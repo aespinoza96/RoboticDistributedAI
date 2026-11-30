@@ -14,6 +14,7 @@ when editing (e.g. `DESTINO ALCANZADO`, `PERSONA DETECTADA`).
 ```
 mir100/                                  Webots project root (open this in Webots)
 ├── worlds/mir100.wbt                    Factory world: MiR100, 3 delivery boxes, pedestrian, UR arms
+├── worlds/mir100_solo_pedestrian.wbt    Same world, but the pedestrian walks (supervisor obstaculos_moviles)
 ├── protos/JetBotRaspberryPiCamera.proto Local camera PROTO mounted on the MiR100 body
 ├── controllers/
 │   ├── keyboard_control/
@@ -25,6 +26,8 @@ mir100/                                  Webots project root (open this in Webot
 │   │   ├── planificador.py              A* route + pure pursuit (Navegador), keep-out zones
 │   │   ├── personas.py                  Locate YOLO people (bearing + depth distance)
 │   │   └── yolo11n.pt                   YOLO11 nano weights (COCO), loaded by name
+│   ├── obstaculos_moviles/obstaculos_moviles.py  Supervisor that walks DEF PERSONA_MOVIL on a fixed route,
+│   │                                    stopping 1.25 m from DEF MIR100 (only in mir100_solo_pedestrian.wbt)
 │   ├── keyboard_matlab/keyboard_matlab.m  Leftover stock Webots MATLAB keyboard teleop (unused)
 │   └── Makefile                         Stock Webots Makefile (not needed for Python)
 └── webots.yaml
@@ -124,7 +127,7 @@ Runs one `robot.step()` loop. Each step:
      (`PERSONA_ZONA_RADIO`, remembered `PERSONA_MEMORIA_S`) the planner avoids.
    Shows an OpenCV window with detections.
 3. **Keyboard**: `1/2/3` start a route to ENTREGA_1/2/3, `0`/space cancel, arrows give
-   manual control (only when not navigating).
+   manual control (only when not navigating), `G` saves the map (spatial memory, below).
 4. **State machine** (`mode`):
    - `GOAL`: rotate in place toward the goal, then drive forward while
      `forward_corridor_clear()`. If blocked, `choose_avoid_direction(scan)` picks the
@@ -157,6 +160,12 @@ Verified once in Webots: ENTREGA_1 reached from the start (around the 8 m convey
 LiDAR hits beyond `MAX_RANGO_IMPACTO` (4 m) only clear free space: sparse far hits,
 inflated, used to join into walls that closed real corridors (false `sin_ruta`). The
 planner retries with `INFLADO_MINIMO` (0.38 m) before reporting `sin_ruta`.
+**Spatial memory** (`Mapa.guardar` / `Mapa.cargar`): `G` saves both layers to
+`keyboard_control/memoria_mapa.npz` (gitignored, atomic write) and the next run loads it at
+start, so A* begins knowing the walls already seen. It only saves on request, because a
+walking person would otherwise be fixed into the map (the depth `alto` layer is never
+erased). `MIR_MEMORIA_MAPA=0` starts empty; a file with another geometry is ignored with a
+warning. Delete the file after changing the world layout.
 `volcar_mapa` dumps the layers for diagnosis.
 
 ### Tasks and the command bridge

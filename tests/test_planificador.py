@@ -6,6 +6,7 @@ entre el robot y la entrega, y solo se puede pasar rodeandola por un extremo.
 import math
 import os
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -96,6 +97,27 @@ class TestMapa(unittest.TestCase):
         x = lidar.POSICION_FRONTAL[0] + 5.5
         self.assertFalse(m.ocupado()[m.celda(x, lidar.POSICION_FRONTAL[1])])
         self.assertLess(m.log_odds[m.celda(3.0, lidar.POSICION_FRONTAL[1])], 0)  # el tramo previo si queda libre
+
+    def test_memoria_espacial_guardar_y_cargar(self):
+        m = mapa.Mapa()
+        m.log_odds[m.celda(2.0, 1.0)] = 3.0
+        m.alto[m.celda(-1.0, 0.5)] = 1.2
+        with tempfile.TemporaryDirectory() as carpeta:
+            ruta = os.path.join(carpeta, "memoria.npz")
+            m.guardar(ruta)
+            self.assertEqual(os.listdir(carpeta), ["memoria.npz"])   # sin restos del archivo temporal
+            copia = mapa.Mapa()
+            copia.cargar(ruta)
+        self.assertTrue(copia.ocupado()[copia.celda(2.0, 1.0)])
+        self.assertTrue(copia.ocupado()[copia.celda(-1.0, 0.5)])
+        self.assertTrue(np.array_equal(copia.log_odds, m.log_odds))
+
+    def test_memoria_espacial_rechaza_otra_geometria(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            ruta = os.path.join(carpeta, "memoria.npz")
+            mapa.Mapa(resolucion=0.2).guardar(ruta)
+            with self.assertRaises(ValueError):
+                mapa.Mapa().cargar(ruta)
 
     def test_pose_girada(self):
         m = mapa.Mapa()
