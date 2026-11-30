@@ -97,7 +97,7 @@ PERSONA_PARADA_M = 1.00           # PRIORIDAD: persona a esta holgura o menos = 
 PERSONA_PARADA_FRENTE_M = 1.50    # de FRENTE (+-PERSONA_ANGULO_FRENTE) frena antes: si no, el planificador
                                   # esquiva las piernas (que el LiDAR pone en el mapa) antes de llegar a 1 m
 PERSONA_ESPERA_S = 60.0           # segundos (de simulacion) que espera antes de retomar la tarea
-VERSION_CONTROLADOR = "2026-11-24 personas: YOLOE, parada 1.0 m (1.5 m de frente), luz amarilla y voz, sigue cuando se aparta"
+VERSION_CONTROLADOR = "2026-11-30 memoria espacial: el mapa se guarda (tecla G) y se carga al arrancar"
 PERSONA_REARME_M = 1.30           # la parada se rearma cuando la persona se aleja mas que esto (o deja de verse)
 PERSONA_LIBRE_S = 2.0             # sin rastro de la persona este tiempo (camara y LiDAR) = se fue: continuar
 PERSONA_RASTRO_M = 0.45           # ecos del LiDAR a menos de esto de donde estaba = sigue ahi (sus piernas)
@@ -163,6 +163,12 @@ PLAN_DIAGONAL_MIN = 0.25
 PLAN_LADO_MIN = 0.12
 PLAN_GIRO_MIN = 0.25
 PLAN_LLEGADA_CERCA = 0.60          # la meta cae en un obstaculo: llegar a esto cuenta como exito
+
+# Memoria espacial: el mapa se guarda con la tecla G y se carga al arrancar, asi el A* empieza
+# conociendo lo ya visto. Solo se guarda a pedido: un guardado automatico fijaria en el mapa
+# obstaculos pasajeros (una persona caminando). MIR_MEMORIA_MAPA=0 arranca con el mapa vacio.
+MEMORIA_MAPA_ACTIVA = os.getenv("MIR_MEMORIA_MAPA", "1") != "0"
+MEMORIA_MAPA_ARCHIVO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memoria_mapa.npz")
 
 MODE_PLAN = "PLAN"
 MODE_GOAL = "GOAL"
@@ -362,6 +368,14 @@ depth_sectors = {}
 depth_hits = []
 depth_points_xy = (np.zeros(0), np.zeros(0))
 occupancy_map = mapa_mod.Mapa()
+if MEMORIA_MAPA_ACTIVA and os.path.isfile(MEMORIA_MAPA_ARCHIVO):
+    try:
+        occupancy_map.cargar(MEMORIA_MAPA_ARCHIVO)
+        print("MEMORIA ESPACIAL CARGADA: {:.1f} m2 conocidos ({})".format(
+            np.count_nonzero(occupancy_map.conocido()) * occupancy_map.resolucion ** 2, MEMORIA_MAPA_ARCHIVO))
+    except Exception as error:  # noqa: BLE001 - un archivo roto no debe impedir arrancar
+        occupancy_map = mapa_mod.Mapa()
+        print("ADVERTENCIA: no se pudo cargar la memoria espacial ({}); se empieza con el mapa vacio".format(error))
 navigator = planificador.Navegador(occupancy_map, PLAN_VELOCIDAD, PLAN_OMEGA)
 if PLANIFICADOR_ACTIVO and WORLD_UP_AXIS != "Z":
     print("ADVERTENCIA: el planificador asume Z hacia arriba; se usa la navegacion reactiva.")
@@ -796,7 +810,7 @@ def handle_command(client, message):
 
 print("\nMiR100: YOLO + LiDAR + profundidad + mapa A*")
 print("VERSION DEL CONTROLADOR: " + VERSION_CONTROLADOR)
-print("Teclas 1/2/3: destino | 0 o ESPACIO: cancelar | Flechas: control manual")
+print("Teclas 1/2/3: destino | 0 o ESPACIO: cancelar | Flechas: control manual | G: guardar mapa")
 print("Evasion: regla local con LiDAR (lado con mas espacio libre)")
 print("PRECAUCION: prueba inicial en simulacion despejada, velocidad baja\n")
 
@@ -955,6 +969,12 @@ while robot.step(time_step) != -1:
         stop_navigation()
         maneuver = None
         print("NAVEGACION CANCELADA: STOP")
+    elif key == ord("G") or key == ord("g"):
+        try:
+            occupancy_map.guardar(MEMORIA_MAPA_ARCHIVO)
+            print("MEMORIA ESPACIAL GUARDADA: {} m2 conocidos ({})".format(known_map_m2(), MEMORIA_MAPA_ARCHIVO))
+        except OSError as error:
+            print("ERROR AL GUARDAR LA MEMORIA ESPACIAL: {}".format(error))
     elif not navigation_active and maneuver is None:
         if key == Keyboard.UP:
             manual_speed = min(SPEED_MAX, manual_speed + SPEED_INCREMENT)

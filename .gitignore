@@ -7,3 +7,5 @@ mir100/controllers/keyboard_control/yoloe_personas.pt
 mir100/controllers/keyboard_control/yolo_personas.pt
 mir100/worlds/_*.wbt
 mir100/worlds/._*
+mir100/controllers/keyboard_control/memoria_mapa.npz
+mir100/controllers/keyboard_control/memoria_mapa.npz.tmp

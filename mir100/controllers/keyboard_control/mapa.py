@@ -9,9 +9,13 @@ Dos capas en el mismo marco del mundo:
 Ocupado = ocupado en cualquiera de las dos. Las celdas desconocidas se planifican
 como libres (optimista): el robot va hacia lo que no conoce y replanifica al verlo.
 
+Memoria espacial: guardar() / cargar() conservan las dos capas entre ejecuciones, asi
+el robot arranca conociendo las paredes que ya vio (antes el mapa empezaba vacio).
+
 Pose = (x, y, yaw) en el mundo (Z arriba), yaw en rad. Sin dependencias de Webots.
 """
 import math
+import os
 
 import numpy as np
 
@@ -126,3 +130,23 @@ class Mapa:
         plano = self.alto.reshape(-1)
         plano[self._celdas_unicas(xs, ys)] += LOG_ODDS_ALTO
         np.clip(self.alto, 0.0, LOG_ODDS_MAX, out=self.alto)
+
+    def guardar(self, ruta):
+        """Guarda el mapa (memoria espacial) en un .npz. Escritura atomica: un corte no deja un archivo roto."""
+        temporal = ruta + ".tmp"
+        with open(temporal, "wb") as archivo:
+            np.savez(archivo, log_odds=self.log_odds, alto=self.alto,
+                     origen=np.array([self.x_min, self.y_min]), resolucion=self.resolucion)
+        os.replace(temporal, ruta)
+
+    def cargar(self, ruta):
+        """Carga un mapa guardado con guardar(). ValueError si su geometria no es la de este mapa."""
+        with np.load(ruta) as datos:
+            origen = datos["origen"]
+            misma_geometria = (datos["log_odds"].shape == self.log_odds.shape and datos["alto"].shape == self.alto.shape
+                               and np.allclose(origen, [self.x_min, self.y_min])
+                               and math.isclose(float(datos["resolucion"]), self.resolucion))
+            if not misma_geometria:
+                raise ValueError("el mapa guardado tiene otro origen, tamano o resolucion")
+            self.log_odds[...] = datos["log_odds"]
+            self.alto[...] = datos["alto"]
