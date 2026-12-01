@@ -14,7 +14,7 @@ when editing (e.g. `DESTINO ALCANZADO`, `PERSONA DETECTADA`).
 ```
 mir100/                                  Webots project root (open this in Webots)
 ├── worlds/mir100.wbt                    Factory world: MiR100, 3 delivery boxes, pedestrian, UR arms
-├── worlds/mir100_solo_pedestrian.wbt    Same world, but the pedestrian walks (supervisor obstaculos_moviles)
+├── worlds/mir100_solo_pedestrian.wbt    Same world, but the pedestrian walks (its controller is obstaculos_moviles)
 ├── protos/JetBotRaspberryPiCamera.proto Local camera PROTO mounted on the MiR100 body
 ├── controllers/
 │   ├── keyboard_control/
@@ -26,8 +26,14 @@ mir100/                                  Webots project root (open this in Webot
 │   │   ├── planificador.py              A* route + pure pursuit (Navegador), keep-out zones
 │   │   ├── personas.py                  Locate YOLO people (bearing + depth distance)
 │   │   └── yolo11n.pt                   YOLO11 nano weights (COCO), loaded by name
-│   ├── obstaculos_moviles/obstaculos_moviles.py  Supervisor that walks DEF PERSONA_MOVIL on a fixed route,
-│   │                                    stopping 1.25 m from DEF MIR100 (only in mir100_solo_pedestrian.wbt)
+│   ├── obstaculos_moviles/obstaculos_moviles.py  Controller of the Pedestrian itself (controllerArgs must not be
+│   │                                    empty, or the PROTO is built rigid, without joints). Walks a ~63 m round like an
+│   │                                    operator: its spot -> ENTREGA_1 -> ENTREGA_2 -> ENTREGA_3 -> its spot (5 s stop
+│   │                                    at each), through the aisles around the conveyors (the elevated one splits the
+│   │                                    factory, so E2 -> E3 goes around by the south), curving at corners, at 0.5 m/s
+│   │                                    with the stock Webots walk cycle (limbs, standing pose when stopped). It stops 1.25 m from DEF
+│   │                                    MIR100 and turns back after 3 s blocked, so robot and person never
+│   │                                    wait for each other forever (only in mir100_solo_pedestrian.wbt)
 │   ├── keyboard_matlab/keyboard_matlab.m  Leftover stock Webots MATLAB keyboard teleop (unused)
 │   └── Makefile                         Stock Webots Makefile (not needed for Python)
 └── webots.yaml
@@ -105,22 +111,52 @@ Runs one `robot.step()` loop. Each step:
      camino para que pueda continuar." (macOS `say`, voice `MIR_VOZ`, default Paulina),
      repeats every 20 s, and says "Gracias. Continúo." when it resumes. Sound plays on the
      host running Webots; `MIR_SONIDO=0` mutes it.
-   - **Priority stop:** a person at `PERSONA_PARADA_M` (1.0 m) clearance or less, or
-     `PERSONA_PARADA_FRENTE_M` (1.5 m) when ahead (±35°, `person_stop_distance`), stops the
-     robot. The frontal margin exists because the LiDAR puts the person's legs in the map
-     and the planner would otherwise swerve before reaching 1 m. Verified in Webots: stopped
-     1.50 m in front of the pedestrian, located within ~0.15 m of its real position. The
-     YOLO window shows each person's measured clearance and source (red = STOP), and the
-     controller prints `VERSION DEL CONTROLADOR` at start. The stop and starts a `PERSONA_ESPERA_S` (60 s, sim time) wait in
-     `WAIT_PERSON`; event `persona_cerca` (distance, angle, world position). The task
-     **resumes as soon as the person moves away** (no trace from the camera or LiDAR
-     echoes within `PERSONA_RASTRO_M` of where they stood for `PERSONA_LIBRE_S`, 2 s;
-     event `persona_se_aparto`). If they are still there after `PERSONA_ESPERA_S` (60 s) it
-     ends `detenida` / `persona_sigue_cerca`. Verified in Webots with a walking pedestrian:
-     stopped at 1.5 m, then resumed ~7 s later when they had walked away. New orders during the wait also wait. Fires once per
-     encounter; re-arms beyond `PERSONA_REARME_M` (1.3 m) or out of view.
-   - Under `PERSONA_LENTO_M` (2 m) speed is capped at `PERSONA_VELOCIDAD`; forward motion
-     is blocked for a person ahead (±`PERSONA_ANGULO_FRENTE`) within the stop distance.
+   - **Priority stop (safety rule, `personas.VigilanciaPersonas` + `EscaneoPersonas`):**
+     1. A person **ahead or at the sides** (|angle| ≤ `PERSONA_ANGULO_VIGILANCIA`, 120°;
+        behind doesn't count) with less than `PERSONA_PARADA_M` (**2 m**, clearance from the
+        robot's edge) stops the robot **immediately**, with or without a task, and the reason
+        is reported: console `PARADA POR PERSONA: ...` and event `persona_cerca`
+        (`motivo: persona_en_zona_de_seguridad`, distance, angle, world position, `detalle`).
+     2. With a moving task it waits in `WAIT_PERSON` (`person_phase = "esperando"`, asks for
+        way by voice) until **nobody, in any direction, is within `PERSONA_LIBRE_M` (3 m)** for
+        `PERSONA_LIBRE_S` (2 s).
+     3. Then a **180° scan** (`"escaneando"`, event `escaneo_personas`): it turns in place to
+        +45°, −45° and back (`PERSONA_ESCANEO_GRADOS`, 0.3 rad/s, ~13 s), so the 90° camera
+        covers −90…+90°. Someone within 3 m during the scan → back to waiting (event
+        `persona_durante_escaneo`); the scan uses collision turn margins, and if safety
+        blocks the turn for `PERSONA_ESCANEO_BLOQUEO_S` (3 s) it also goes back to waiting
+        (event `escaneo_bloqueado`). A clean scan resumes the task (event `persona_se_aparto`).
+     4. If that isn't achieved within `PERSONA_ESPERA_S` (90 s, sim time) the task ends
+        `detenida` / `persona_sigue_cerca` and the robot stays stopped.
+     A new order while someone is in the zone also waits; `parar` / Space end the wait. The only
+     exception is **moving away** (`personas.maniobra_que_aleja`): `girar` in place, or `avanzar`
+     backwards when every nearby person is ahead (|angle| < 90°), runs even with someone in the zone
+     (event `maniobra_de_escape`); forward never, and backwards not with someone behind. Added after
+     an agent mission where a false 1.6 m reading left the robot unable even to turn or back off.
+     People are tracked in world coordinates (`people_memory`, `PERSONA_RECUERDO_S`) and
+     **refreshed by LiDAR echoes** within `PERSONA_RASTRO_M` of where they were seen
+     (`refresh_people_with_lidar`), so a person who leaves the camera view to the side, or
+     whom the detector misses, still counts, for up to `PERSONA_RASTRO_MAX_S` (15 s) after the
+     camera last saw them. Without that cap a false detection next to a box (seen in Webots:
+     a "person" at (0.96, −1.48), far from the pedestrian) kept the robot stopped for the whole
+     90 s; with it, the memory expires and the 180° scan looks again with the camera.
+     **Person behind an obstacle** (`personas.ubicar`, `FACTOR_OCLUSION` 0.6): the first depth point
+     or LiDAR echo in the person's direction can be a conveyor or table in front of them (also seen
+     with depth: the pedestrian ~8 m away behind table(1) read as "1.6 m", its legs, and blocked the
+     robot for a whole agent mission) (seen in Webots:
+     the pedestrian ~4 m away behind the y −1.05 conveyor read as "2 m", on the conveyor, and
+     stopped the robot). If the LiDAR distance is under 0.6 × the box-height estimate and the box
+     isn't cut by the image edge, the box-height estimate is used (`fuente:
+     "tamano_tras_obstaculo"`, counts only while visible). Known limit: a crouching person 2–3 m
+     away could be read as farther; within 1.95 m the depth camera measures them first, and the
+     final safety never drives toward a person ahead within 1.5 m. Before 2026-11-30 the stop was at 1.0 m (1.5 m
+     ahead) and the robot resumed when the spot where the person *first* stood was empty, so
+     it resumed with a walking person still 1 m away. The YOLO window shows each person's
+     measured clearance and source (red = inside the 2 m stop zone), and the controller
+     prints `VERSION DEL CONTROLADOR` at start.
+   - Under `PERSONA_LENTO_M` (2 m) speed is capped at `PERSONA_VELOCIDAD`; the final safety
+     layer also blocks forward motion toward a person ahead (±`PERSONA_ANGULO_FRENTE`) within
+     `PERSONA_PARADA_FRENTE_M` (1.5 m), also in manual driving.
    - **The route does not change for people by default** (`al_ver_persona="continuar"`):
      keep-out zones used to close corridors (worse with size-estimated distances) so the
      robot never approached. With `al_ver_persona="rodear"` people become 1.0 m zones
@@ -167,6 +203,15 @@ walking person would otherwise be fixed into the map (the depth `alto` layer is 
 erased). `MIR_MEMORIA_MAPA=0` starts empty; a file with another geometry is ignored with a
 warning. Delete the file after changing the world layout.
 `volcar_mapa` dumps the layers for diagnosis.
+**People are kept out of the map** (`excluir` in `actualizar_lidar` / `actualizar_alto`): LiDAR hits and
+depth points within `PERSONA_EXCLUSION_MAPA_M` (0.7 m) of a remembered person don't mark cells occupied.
+Before 2026-11-30 the walking pedestrian left a trail of "obstacles" (legs in the LiDAR layer, body in the
+depth layer, which is never erased) that closed the east aisle (x 7.2–9.6), the only way from ENTREGA_2 to
+ENTREGA_3, and the task ended `sin_ruta`. People YOLO doesn't recognize (often seen from behind) still reach the depth
+layer, so it is now also **cleared by the depth camera** (`despejar` in `actualizar_alto`): in each of 60
+directions, cells from `DESPEJE_ALTO_MIN_M` (1.0 m, nearer the camera can't see 1 m high) up to the first
+obstacle it sees, or its 1.95 m range, lose `LOG_ODDS_ALTO_LIBRE`. What it still sees, and what is behind
+it, stays. Only with a valid depth reading (`depth_view`).
 
 ### Tasks and the command bridge
 
@@ -188,6 +233,25 @@ and no other thread touches Webots.
   `parar`, `volcar_profundidad(ruta)`, `volcar_mapa(ruta.npz)`, `volcar_camara(ruta.png, cruda)`
   (camera frame + YOLO11n detections at 0.10, for diagnosis). Movement commands return a `tarea_id`
   immediately; the result arrives as an event.
+- **Vision and decision helpers for the agent** (see `docs/plan-vision-agente.md`):
+  - `ver_camara(modo, n, intervalo_s)` → `fotos` (JPEG 640×480 base64, quality 70, ~414 tokens
+    each for Claude) with `etiqueta`, `t`, `pose` and the YOLO people in each. `actual` = 1 photo
+    now; `rafaga` = n (≤ 8) photos of the front every `intervalo_s`, no motion; `barrido` = turns
+    to +45° / −45° and back (`camara_agente.TrabajoCamara`, same turn as the person scan, through
+    the final safety with collision turn margins) for 180° of view. Rafaga and barrido answer when
+    done (deferred response; the client waits up to 45 s; incomplete after 30 s sim). With a task
+    running, `barrido` doesn't turn: it returns the photos of the last person safety scan
+    (`last_scan_photos`, taken automatically at its +45/−45/0 points) plus one now. A new order,
+    `parar` or Space cancel a running capture (it answers with what it has).
+  - `reverificar_personas`: during a person wait, forget people the camera hasn't confirmed in
+    the last 1 s and start the 180° scan now. The robot still resumes only if its own camera sees
+    nobody within 3 m. Result as events (`persona_se_aparto` / `persona_durante_escaneo`).
+  - `olvidar_obstaculos_recientes(radio_m=3, segundos=120)`: clears map cells within the radius
+    that became occupied in the last N seconds (`Mapa.ocupado_desde`, `olvidar_recientes`); old
+    walls are kept and anything still there is re-marked by the sensors at once. Forces a replan.
+  - `reiniciar_robot` (simulation only, for the evaluation): back to the start pose with empty map
+    and person memory; cancels the task. Not exposed as an MCP tool.
+  - Per-order `espera_persona_s` (5–300 s, default `PERSONA_ESPERA_S` = 30 s) on `ir_a` / `ir_a_punto`.
 - **Per-order options** on `ir_a`, `ir_a_punto`, `girar`, `avanzar` (`parse_task_options`):
   `velocidad` (0.05–0.40 m/s, plan speed), `al_ver_persona` = `continuar` (default) | `rodear` |
   `detenerse` (task ends with `estado: "detenida"`, `motivo: "persona_a_la_vista"` as
@@ -215,7 +279,10 @@ and no other thread touches Webots.
 ### MCP server (`agente/servidor_mcp.py`)
 
 Tools: `estado_robot`, `listar_destinos`, `escanear_entorno`, `distancia_por_ruta`, `ir_a`, `ir_a_punto`,
-`girar`, `avanzar`, `parar`, `esperar_tarea`. Movement tools take the per-order options
+`girar`, `avanzar`, `parar`, `esperar_tarea`, and the vision helpers `ver_camara` (returns a text
+summary plus one MCP image per photo, `Image(format="jpeg")`; return annotation `list[str | Image]`
+so MCPServer emits content blocks, not structured data), `reverificar_personas`,
+`olvidar_obstaculos_recientes`. Movement tools take the per-order options
 above, plus `interrumpir_con` (event names, e.g. `persona_detectada`, `obstaculo_alto`):
 the wait returns early with `estado: "en_curso"`, `interrumpida_por` and the event while
 the task keeps running, so the agent can decide mid-task. They wait (default) until the task ends
@@ -253,6 +320,23 @@ connection before the first API call. Each run is logged to `agente/registros/` 
 Uses its own venv (`.venv`, gitignored) because the system Python has `anthropic` 0.x.
 `tests/test_agente.py` drives it with a scripted fake tool runner (no API calls); it is
 skipped under the system Python.
+**Vision** (`SISTEMA_VISION`, appended to the prompt unless `--sin-vision`): on `persona_cerca` the
+agent looks (`ver_camara` rafaga) and decides at once (wait, `reverificar_personas` if the photos
+show nobody, or detour 3 m+ around someone working there); on `sin_ruta` / `persona_sigue_cerca` it
+looks around (barrido) and, if the blocked passage looks free, `olvidar_obstaculos_recientes` and
+retries. `--sin-vision` removes the three tools and that prompt part: the baseline for comparison.
+Token usage of every model turn is summed in `mision.tokens` and saved with the log.
+
+### Evaluation (`agente/evaluacion.py`)
+
+`.venv/bin/python agente/evaluacion.py --repeticiones 3` runs each order (default: entrega 1 and 3)
+with and without vision, alternating, each from `reiniciar_robot`, while a listener records the
+robot's events. Per run: result, reason, real and simulated time, person stops, time stopped by
+people, minimum clearance at a stop, movements, vision calls, tokens. Writes
+`agente/registros/evaluacion_<fecha>/` (`resultados.csv`, `.json`, `resumen.txt`). It calls the
+real API (cost): it says how many missions it will run and asks before starting (`--si` skips).
+The pedestrian keeps walking between runs, so each run meets it at a different point: use several
+repetitions.
 
 ### Design principles (keep these intact)
 

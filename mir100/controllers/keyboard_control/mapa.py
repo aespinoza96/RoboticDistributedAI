@@ -34,6 +34,10 @@ LOG_ODDS_MIN, LOG_ODDS_MAX = -4.0, 4.0
 UMBRAL_OCUPADO = 0.6
 LOG_ODDS_ALTO = 0.35              # la profundidad da muchos puntos por celda: sube de a poco
 UMBRAL_ALTO = 0.6                 # ~2 lecturas para marcar una celda alta
+LOG_ODDS_ALTO_LIBRE = 0.35        # la profundidad ve a traves de la celda: baja lo mismo que sube
+DESPEJE_ALTO_MIN_M = 1.0          # m desde la camara: mas cerca, su campo vertical no llega a 1 m de altura
+                                  # (una mesa pegada al robot no se ve), asi que ahi no se borra nada
+BINS_DESPEJE = 60                 # direcciones (~2 grados) en las que se mide hasta donde se ve libre
 
 
 def desplazamientos_disco(radio_celdas):
@@ -56,6 +60,14 @@ def dilatar(mascara, radio_celdas):
     return resultado
 
 
+def fuera_de_zonas(xs, ys, excluir):
+    """Mascara de los puntos (mundo) que NO caen en ningun disco (x, y, radio) de excluir."""
+    dejar = np.ones(len(xs), dtype=bool)
+    for ex, ey, radio in excluir or ():
+        dejar &= np.hypot(xs - ex, ys - ey) > radio
+    return dejar
+
+
 def robot_a_mundo(pose, x, y):
     px, py, yaw = pose
     c, s = math.cos(yaw), math.sin(yaw)
@@ -69,6 +81,9 @@ class Mapa:
         self.filas = int(round(alto / resolucion))
         self.log_odds = np.zeros((self.filas, self.columnas), dtype=np.float32)
         self.alto = np.zeros((self.filas, self.columnas), dtype=np.float32)
+        # Instante (simulado) en que cada celda paso a ocupada; -inf = desde siempre o libre. Permite
+        # olvidar_recientes(): borrar lo marcado hace poco (una persona, una caja de paso) sin tocar paredes.
+        self.ocupado_desde = np.full((self.filas, self.columnas), -np.inf)
 
     def celda(self, x, y):
         return int(math.floor((y - self.y_min) / self.resolucion)), int(math.floor((x - self.x_min) / self.resolucion))
@@ -91,11 +106,32 @@ class Mapa:
         validas = (filas >= 0) & (filas < self.filas) & (columnas >= 0) & (columnas < self.columnas)
         return np.unique(filas[validas] * self.columnas + columnas[validas])
 
-    def actualizar_lidar(self, pose, rangos, primer_angulo, posicion_sensor, rango_maximo, fov_grados=lidar.FOV_GRADOS):
+    def _anotar_tiempos(self, t, antes):
+        ahora = self.ocupado()
+        self.ocupado_desde[ahora & ~antes] = t
+        self.ocupado_desde[~ahora] = -np.inf
+
+    def olvidar_recientes(self, x, y, radio, desde_t):
+        """Borra (vuelve a desconocido) las celdas a menos de radio de (x, y) que pasaron a ocupadas en
+        o despues de desde_t. Lo que siga ahi lo vuelven a marcar los sensores en la siguiente lectura."""
+        filas = (np.arange(self.filas) + 0.5) * self.resolucion + self.y_min
+        columnas = (np.arange(self.columnas) + 0.5) * self.resolucion + self.x_min
+        cerca = np.hypot(columnas[None, :] - x, filas[:, None] - y) <= radio
+        olvidar = cerca & self.ocupado() & (self.ocupado_desde >= desde_t)
+        self.log_odds[olvidar] = 0.0
+        self.alto[olvidar] = 0.0
+        self.ocupado_desde[olvidar] = -np.inf
+        return int(np.count_nonzero(olvidar))
+
+    def actualizar_lidar(self, pose, rangos, primer_angulo, posicion_sensor, rango_maximo, fov_grados=lidar.FOV_GRADOS,
+                         excluir=None, t=None):
+        """excluir = [(x, y, radio)] en el mundo: impactos ahi no marcan ocupado (personas: si no, al
+        caminar dejan un rastro de "obstaculos" que cierra pasillos; el espacio libre si se marca)."""
         r = np.asarray(rangos, dtype=np.float64)
         total = len(r)
         if total < 2:
             return
+        antes = self.ocupado() if t is not None else None
         angulos = np.radians(primer_angulo + np.arange(total) * fov_grados / (total - 1))
         sin_eco = np.isposinf(r)
         usar = sin_eco | (np.isfinite(r) & (r > lidar.RANGO_MINIMO_VALIDO))
@@ -112,24 +148,42 @@ class Mapa:
         mascara = distancias[None, :] < (largo_libre[:, None] - self.resolucion)
         libres = self._celdas_unicas((ox + dx[:, None] * distancias[None, :])[mascara],
                                      (oy + dy[:, None] * distancias[None, :])[mascara])
-        impactos = self._celdas_unicas(ox + dx[impacto] * r[impacto], oy + dy[impacto] * r[impacto])
+        ix, iy = ox + dx[impacto] * r[impacto], oy + dy[impacto] * r[impacto]
+        if excluir:
+            dejar = fuera_de_zonas(ix, iy, excluir)
+            ix, iy = ix[dejar], iy[dejar]
+        impactos = self._celdas_unicas(ix, iy)
         libres = np.setdiff1d(libres, impactos, assume_unique=True)
 
         plano = self.log_odds.reshape(-1)
         plano[libres] += LOG_ODDS_LIBRE
         plano[impactos] += LOG_ODDS_IMPACTO
         np.clip(self.log_odds, LOG_ODDS_MIN, LOG_ODDS_MAX, out=self.log_odds)
+        if t is not None:
+            self._anotar_tiempos(t, antes)
 
-    def actualizar_alto(self, pose, xs_robot, ys_robot):
-        """Puntos de obstaculo de la camara de profundidad, en el marco del robot."""
+    def actualizar_alto(self, pose, xs_robot, ys_robot, excluir=None, despejar=None, t=None):
+        """Puntos de obstaculo de la camara de profundidad, en el marco del robot. excluir como en
+        actualizar_lidar. despejar = (x_camara, fov_rad, rango_max) de esa misma lectura: borra lo
+        que la camara ve libre (ver _despejar_alto). Sin el, la capa no se borraria nunca."""
+        antes = self.ocupado() if t is not None else None
+        if despejar is not None:
+            self._despejar_alto(pose, np.asarray(xs_robot, dtype=float), np.asarray(ys_robot, dtype=float), *despejar)
         if len(xs_robot) == 0:
+            if t is not None:
+                self._anotar_tiempos(t, antes)
             return
         c, s = math.cos(pose[2]), math.sin(pose[2])
         xs = pose[0] + c * np.asarray(xs_robot) - s * np.asarray(ys_robot)
         ys = pose[1] + s * np.asarray(xs_robot) + c * np.asarray(ys_robot)
+        if excluir:
+            dejar = fuera_de_zonas(xs, ys, excluir)
+            xs, ys = xs[dejar], ys[dejar]
         plano = self.alto.reshape(-1)
         plano[self._celdas_unicas(xs, ys)] += LOG_ODDS_ALTO
         np.clip(self.alto, 0.0, LOG_ODDS_MAX, out=self.alto)
+        if t is not None:
+            self._anotar_tiempos(t, antes)
 
     def guardar(self, ruta):
         """Guarda el mapa (memoria espacial) en un .npz. Escritura atomica: un corte no deja un archivo roto."""
@@ -150,3 +204,29 @@ class Mapa:
                 raise ValueError("el mapa guardado tiene otro origen, tamano o resolucion")
             self.log_odds[...] = datos["log_odds"]
             self.alto[...] = datos["alto"]
+            self.ocupado_desde[...] = -np.inf
+
+    def _despejar_alto(self, pose, xs_robot, ys_robot, x_camara, fov, rango_maximo):
+        """En cada direccion de la camara, las celdas entre DESPEJE_ALTO_MIN_M y el primer obstaculo
+        que ve (o su alcance si no ve ninguno) estan libres: baja su valor "alto". Asi un obstaculo
+        alto que se fue (una persona, una caja movida) deja de cerrar pasillos; lo que la camara
+        sigue viendo, y lo que esta detras, no se toca."""
+        limite = np.full(BINS_DESPEJE, rango_maximo * 0.95)
+        if len(xs_robot):
+            angulos = np.arctan2(ys_robot, xs_robot - x_camara)
+            distancias = np.hypot(xs_robot - x_camara, ys_robot)
+            indices = np.floor((angulos + fov / 2.0) / fov * BINS_DESPEJE).astype(np.int64)
+            dentro = (indices >= 0) & (indices < BINS_DESPEJE)
+            np.minimum.at(limite, indices[dentro], distancias[dentro])
+        centros = -fov / 2.0 + (np.arange(BINS_DESPEJE) + 0.5) * fov / BINS_DESPEJE
+        pasos = np.arange(DESPEJE_ALTO_MIN_M, rango_maximo, self.resolucion * 0.5)
+        mascara = pasos[None, :] < (limite[:, None] - 1.5 * self.resolucion)
+        if not mascara.any():
+            return
+        rx = (x_camara + np.cos(centros)[:, None] * pasos[None, :])[mascara]
+        ry = (np.sin(centros)[:, None] * pasos[None, :])[mascara]
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        celdas = self._celdas_unicas(pose[0] + c * rx - s * ry, pose[1] + s * rx + c * ry)
+        plano = self.alto.reshape(-1)
+        plano[celdas] -= LOG_ODDS_ALTO_LIBRE
+        np.clip(self.alto, 0.0, LOG_ODDS_MAX, out=self.alto)

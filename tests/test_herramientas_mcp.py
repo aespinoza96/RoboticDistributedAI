@@ -77,6 +77,17 @@ class RobotSimulado:
                                           {"nombre": "ENTREGA_3", "posicion": [-3.61, 4.31], "distancia": 7.0}]})
         elif cmd == "escanear":
             responder(True, {"lidar": {"front": 0.8}, "lado_sugerido_para_evadir": "LEFT"})
+        elif cmd == "ver_camara":
+            n = {"actual": 1, "barrido": 3}.get(args.get("modo"), int(args.get("n", 4)))
+            foto = {"etiqueta": "frente", "t": self.t, "pose": [3.36, 4.95, 0.0],
+                    "personas": [{"holgura": 1.8, "angulo": 5, "fuente": "lidar", "posicion": [5.0, 5.0]}],
+                    "jpeg_base64": "/9j/2Q=="}
+            responder(True, {"modo": args.get("modo"), "fotos": [dict(foto, etiqueta="foto {}".format(i + 1)) for i in range(n)],
+                             "incompleto": False})
+        elif cmd == "reverificar_personas":
+            responder(True, {"iniciado": True, "personas_olvidadas": 1})
+        elif cmd == "olvidar_obstaculos_recientes":
+            responder(True, {"celdas_olvidadas": 7, "radio_m": args.get("radio_m"), "segundos": args.get("segundos")})
         elif cmd == "parar":
             if self.tarea:
                 self.pendientes.clear()
@@ -231,12 +242,58 @@ class TestServidorMCP(unittest.TestCase):
 
         nombres, resultado = asyncio.run(flujo())
         self.assertEqual(nombres, ["avanzar", "distancia_por_ruta", "escanear_entorno", "esperar_tarea", "estado_robot",
-                                   "girar", "ir_a", "ir_a_punto", "listar_destinos", "parar"])
+                                   "girar", "ir_a", "ir_a_punto", "listar_destinos", "olvidar_obstaculos_recientes",
+                                   "parar", "reverificar_personas", "ver_camara"])
 
         self.assertFalse(resultado.is_error)
         datos = resultado.structured_content or json.loads(resultado.content[0].text)
         datos = datos.get("result", datos)
         self.assertEqual(datos["motivo"], "evasion_sin_salida")
+
+    def test_ver_camara_devuelve_texto_e_imagenes(self):
+        from mcp import Client
+        from servidor_mcp import servidor
+
+        async def flujo():
+            async with Client(servidor) as cliente:
+                return await cliente.call_tool("ver_camara", {"modo": "barrido"})
+
+        resultado = asyncio.run(flujo())
+        self.assertFalse(resultado.is_error)
+        tipos = [bloque.type for bloque in resultado.content]
+        self.assertEqual(tipos.count("image"), 3)
+        self.assertEqual(resultado.content[1 + 1].mime_type, "image/jpeg")
+        resumen = json.loads(resultado.content[0].text)
+        self.assertNotIn("jpeg_base64", json.dumps(resumen))     # el texto no repite la imagen en base64
+        self.assertEqual(len(resumen["fotos"]), 3)
+
+
+class TestAyudasVision(unittest.TestCase):
+    def setUp(self):
+        self.robot = RobotSimulado()
+        herramientas.PUERTO = self.robot.puente.puerto
+
+    def tearDown(self):
+        self.robot.cerrar()
+
+    def test_ver_camara_rafaga(self):
+        r = herramientas.ver_camara(modo="rafaga", n=4)
+        self.assertEqual(len(r["fotos"]), 4)
+        self.assertEqual(self.robot.ordenes[-1], ("ver_camara", {"modo": "rafaga", "n": 4, "intervalo_s": 0.5}))
+
+    def test_reverificar_y_olvidar_llegan_al_robot(self):
+        self.assertTrue(herramientas.reverificar_personas()["iniciado"])
+        r = herramientas.olvidar_obstaculos_recientes(radio_m=2.5, segundos=60)
+        self.assertEqual(r["celdas_olvidadas"], 7)
+        self.assertEqual(self.robot.ordenes[-1], ("olvidar_obstaculos_recientes", {"radio_m": 2.5, "segundos": 60}))
+
+    def test_espera_persona_llega_con_la_orden(self):
+        herramientas.ir_a("ENTREGA_2", espera_persona_s=45)
+        self.assertEqual(self.robot.ordenes[-1], ("ir_a", {"destino": "ENTREGA_2", "espera_persona_s": 45}))
+
+    def test_sugerencias_de_vision(self):
+        for motivo in ("persona_cerca", "persona_sigue_cerca", "sin_ruta"):
+            self.assertIn("ver_camara", herramientas.SUGERENCIAS[motivo])
 
 
 if __name__ == "__main__":
