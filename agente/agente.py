@@ -64,14 +64,15 @@ Limites:
   hacia zonas que el robot aun no vio (a 2-4 m, hacia el lado libre) y vuelve a probar.
   Solo al llegar al limite de intentos sin avance, deten el robot con parar y reporta el
   fallo con lo que aprendiste del entorno.
-- PRIORIDAD de seguridad: si el robot ve una persona a 1 m o menos, se DETIENE solo y espera
-  60 s; la herramienta en curso vuelve en ese momento con estado "en_curso" e
+- PRIORIDAD de seguridad: si el robot ve una persona delante o a los lados a menos de 2 m, se
+  DETIENE solo al instante y espera hasta 30 s (espera_persona_s en ir_a / ir_a_punto); la herramienta en curso vuelve en ese momento con estado "en_curso" e
   interrumpida_por "persona_cerca" (distancia, angulo y posicion de la persona). Eso no es
   un fallo: anota que el robot se detuvo por una persona y dilo en el reporte. Despues:
   * si la orden pedia detenerse ante personas, esta cumplida: llama a parar y reporta;
   * si no, llama a esperar_tarea con el mismo tarea_id: el robot le pide paso en voz alta
-    y retoma la tarea solo en cuanto la persona se aparta (evento persona_se_aparto); si
-    a los 60 s sigue ahi, la tarea termina "detenida" con motivo "persona_sigue_cerca" y
+    y retoma la tarea solo cuando no queda nadie a menos de 3 m y un escaneo de 180 grados lo
+    confirma (eventos escaneo_personas y persona_se_aparto); si en la espera no se pudo, la tarea
+    termina "detenida" con motivo "persona_sigue_cerca" y
     decides tu (rodearla o reportar). Una orden nueva
     durante la espera tambien espera; nunca avances hacia la persona.
 - Ordenes con condiciones: las herramientas de movimiento aceptan opciones.
@@ -96,6 +97,29 @@ resumen para el operador (en espanol, claro y breve), el motivo tecnico si fallo
 pasos realizados y, si fallo, que haria falta para lograrlo. No llames a ninguna
 herramienta despues de reportar.
 """
+
+
+# Se agrega al sistema solo con las herramientas de vision (sin --sin-vision): asi la comparacion
+# con y sin vision cambia solo eso.
+SISTEMA_VISION = """
+Vision (ver_camara, reverificar_personas, olvidar_obstaculos_recientes): sirven para DECIDIR
+rapido con lo que el robot ve, nunca para acercarte a una persona; la parada del robot manda.
+- Ante interrumpida_por "persona_cerca": pide ver_camara(modo="rafaga", n=3) y decide en ese turno:
+  * la persona camina y se aleja o cruza: esperar_tarea (el robot sigue solo, tras su escaneo);
+  * en las fotos no hay ninguna persona (deteccion falsa) o ya se fue: reverificar_personas y
+    luego esperar_tarea; el robot vuelve a mirar y solo sigue si su camara no ve a nadie;
+  * esta quieta trabajando en el paso: espera a que la tarea termine "detenida" o llama a parar y
+    rodea con ir_a_punto por el lado libre, a 3 m o mas de ella; despues vuelve a ir_a.
+- Ante "sin_ruta" (o "persona_sigue_cerca"): pide ver_camara(modo="barrido"). Si el paso que el mapa
+  da por cerrado se ve libre (lo cerro una persona o algo que ya no esta), llama a
+  olvidar_obstaculos_recientes y vuelve a ir_a. Si hay algo real, rodealo o informa que hay.
+- Con una persona a menos de 3 m el robot solo acepta alejarse: girar en el sitio, o retroceder
+  (avanzar con metros negativos) si todas las personas estan delante. Sirve para salir de un sitio
+  donde una deteccion dudosa lo deja quieto; cualquier otra orden espera a que la zona quede libre.
+- Pide pocas fotos (cada una cuesta tokens y tiempo): una rafaga o un barrido por decision.
+  En el reporte di que viste en las fotos y que decidiste por eso.
+"""
+HERRAMIENTAS_DE_VISION = {"ver_camara", "reverificar_personas", "olvidar_obstaculos_recientes"}
 
 
 def cargar_env():
@@ -133,6 +157,8 @@ class Mision:
         self.movimientos = 0
         self.reporte = None
         self.bitacora = []
+        self.tokens = {}              # suma de usage de todos los turnos del modelo
+        self.con_vision = True
         self.ultimo_resultado_robot = None
 
     def fijar_objetivo(self, herramienta, datos):
@@ -308,8 +334,9 @@ def imprimir(texto):
     print(texto, flush=True)
 
 
-async def ejecutar(orden, max_pasos, max_movimientos, minutos, esfuerzo, max_sin_progreso=3):
+async def ejecutar(orden, max_pasos, max_movimientos, minutos, esfuerzo, max_sin_progreso=3, con_vision=True):
     mision = Mision(orden, max_movimientos, minutos * 60, max_sin_progreso)
+    mision.con_vision = con_vision
     parametros = StdioServerParameters(command=sys.executable, args=[os.path.join(DIRECTORIO, "servidor_mcp.py")],
                                        env=dict(os.environ))
     cliente = anthropic.AsyncAnthropic()
@@ -317,6 +344,8 @@ async def ejecutar(orden, max_pasos, max_movimientos, minutos, esfuerzo, max_sin
         async with ClientSession(lectura, escritura) as sesion:
             await sesion.initialize()
             herramientas_mcp = (await sesion.list_tools()).tools
+            if not con_vision:
+                herramientas_mcp = [h for h in herramientas_mcp if h.name not in HERRAMIENTAS_DE_VISION]
             async def consultar_ruta(destino):
                 # Metros por ruta segun el mapa del robot; sin planificador o con error, None.
                 try:
@@ -349,7 +378,7 @@ async def ejecutar(orden, max_pasos, max_movimientos, minutos, esfuerzo, max_sin
             runner = cliente.beta.messages.tool_runner(
                 model=MODELO,
                 max_tokens=16000,
-                system=SISTEMA,
+                system=SISTEMA + (SISTEMA_VISION if con_vision else ""),
                 tools=herramientas,
                 messages=[{"role": "user", "content": orden}],
                 max_iterations=max_pasos,
@@ -363,6 +392,10 @@ async def ejecutar(orden, max_pasos, max_movimientos, minutos, esfuerzo, max_sin
             try:
                 async for mensaje in runner:
                     ultimo = mensaje
+                    uso = getattr(mensaje, "usage", None)
+                    if uso is not None:
+                        for clave in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+                            mision.tokens[clave] = mision.tokens.get(clave, 0) + (getattr(uso, clave, 0) or 0)
                     for bloque in mensaje.content:
                         if bloque.type == "text" and bloque.text.strip():
                             mision.registrar("texto", texto=bloque.text)
@@ -395,8 +428,7 @@ async def ejecutar(orden, max_pasos, max_movimientos, minutos, esfuerzo, max_sin
             # Nunca dejar el robot moviendose tras un fallo o una interrupcion.
             if mision.reporte["resultado"] != "exito":
                 await sesion.call_tool("parar", {})
-            if ultimo is not None:
-                mision.registrar("uso", entrada=getattr(ultimo.usage, "input_tokens", None), salida=getattr(ultimo.usage, "output_tokens", None))
+            mision.registrar("uso", **mision.tokens)
     return mision
 
 
@@ -406,8 +438,9 @@ def guardar(mision):
     nombre = datetime.datetime.now().strftime("mision_%Y%m%d_%H%M%S.json")
     ruta = os.path.join(carpeta, nombre)
     with open(ruta, "w", encoding="utf-8") as archivo:
-        json.dump({"orden": mision.orden, "reporte": mision.reporte, "movimientos": mision.movimientos,
-                   "bitacora": mision.bitacora}, archivo, ensure_ascii=False, indent=2, default=str)
+        json.dump({"orden": mision.orden, "con_vision": mision.con_vision, "reporte": mision.reporte,
+                   "movimientos": mision.movimientos, "tokens": mision.tokens, "bitacora": mision.bitacora},
+                  archivo, ensure_ascii=False, indent=2, default=str)
     return ruta
 
 
@@ -436,6 +469,8 @@ def main():
                         help="Intentos de navegacion seguidos sin acercarse al destino antes de detenerse (default 3)")
     parser.add_argument("--minutos", type=float, default=15.0, help="Tiempo maximo de la mision, reloj real (default 15)")
     parser.add_argument("--esfuerzo", default="high", choices=["low", "medium", "high", "xhigh", "max"])
+    parser.add_argument("--sin-vision", action="store_true",
+                        help="Sin ver_camara / reverificar_personas / olvidar_obstaculos_recientes (linea base para comparar)")
     opciones = parser.parse_args()
 
     if not (os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")):
@@ -443,7 +478,7 @@ def main():
         return 1
     try:
         mision = asyncio.run(ejecutar(opciones.orden, opciones.max_pasos, opciones.max_movimientos, opciones.minutos,
-                                      opciones.esfuerzo, opciones.max_sin_progreso))
+                                      opciones.esfuerzo, opciones.max_sin_progreso, con_vision=not opciones.sin_vision))
     except KeyboardInterrupt:
         imprimir("\nInterrumpido. Deteniendo el robot.")
         try:

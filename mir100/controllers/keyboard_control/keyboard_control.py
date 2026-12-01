@@ -43,6 +43,8 @@ import mapa as mapa_mod  # noqa: E402
 import planificador  # noqa: E402
 import personas  # noqa: E402
 import avisos  # noqa: E402
+import camara_agente  # noqa: E402
+import base64  # noqa: E402
 
 # ===================================================
 # CONFIGURACION - AJUSTAR EN TU ESCENARIO
@@ -92,15 +94,29 @@ YOLO_CONFIANZA_PERSONA_YOLO11 = 0.35
 PERSONA_PROPORCION_MIN = 1.3
 YOLO_EVERY_N_STEPS = 3
 PERSON_CLEAR_DETECTIONS = 5       # 5 inferencias seguidas sin persona bloqueando antes de reanudar.
-# Personas: pasar con cuidado. Frenar solo si esta DELANTE y cerca; si no, ir despacio y rodearla.
-PERSONA_PARADA_M = 1.00           # PRIORIDAD: persona a esta holgura o menos = el robot se detiene, avisa y espera
-PERSONA_PARADA_FRENTE_M = 1.50    # de FRENTE (+-PERSONA_ANGULO_FRENTE) frena antes: si no, el planificador
-                                  # esquiva las piernas (que el LiDAR pone en el mapa) antes de llegar a 1 m
-PERSONA_ESPERA_S = 60.0           # segundos (de simulacion) que espera antes de retomar la tarea
-VERSION_CONTROLADOR = "2026-11-30 memoria espacial: el mapa se guarda (tecla G) y se carga al arrancar"
-PERSONA_REARME_M = 1.30           # la parada se rearma cuando la persona se aleja mas que esto (o deja de verse)
-PERSONA_LIBRE_S = 2.0             # sin rastro de la persona este tiempo (camara y LiDAR) = se fue: continuar
+# PRIORIDAD, regla de seguridad (personas.VigilanciaPersonas / EscaneoPersonas):
+# 1. Una persona DELANTE o A LOS LADOS a menos de PERSONA_PARADA_M detiene al robot AL INSTANTE,
+#    sin esperar orden, y se avisa por que (evento persona_cerca).
+# 2. Para seguir: nadie a menos de PERSONA_LIBRE_M (en cualquier direccion) durante PERSONA_LIBRE_S,
+#    y despues un escaneo de 180 grados (mirar a +45 y -45 y volver) sin nadie a menos de
+#    PERSONA_LIBRE_M. Si en el escaneo aparece alguien, vuelve a esperar y repite.
+PERSONA_PARADA_M = 2.0            # m de holgura (desde el borde del robot) que provocan la parada
+PERSONA_ANGULO_VIGILANCIA = 120.0 # grados a cada lado: delante y a los lados (detras no cuenta)
+PERSONA_LIBRE_M = 3.0             # m: nadie mas cerca que esto para poder seguir
+PERSONA_LIBRE_S = 2.0             # la zona libre sin nadie (camara y LiDAR) este tiempo = escanear
+PERSONA_ESCANEO_GRADOS = (45.0, -45.0, 0.0)   # objetivos del escaneo respecto al rumbo de la parada
+PERSONA_ESCANEO_OMEGA = 0.30      # rad/s del giro del escaneo (unos 13 s en total)
+PERSONA_ESCANEO_BLOQUEO_S = 3.0   # la seguridad impide el giro del escaneo este tiempo = no se pudo escanear
+PERSONA_ESPERA_S = 30.0           # segundos (de simulacion) de espera; despues la tarea termina "detenida" y
+                                  # decide el agente (con fotos). Cada orden puede cambiarlo: espera_persona_s
+ESPERA_PERSONA_MIN_S, ESPERA_PERSONA_MAX_S = 5.0, 300.0
+CAMARA_JPEG_CALIDAD = 70          # fotos para el agente (ver_camara): ~40 KB, ~414 tokens a 640x480
 PERSONA_RASTRO_M = 0.45           # ecos del LiDAR a menos de esto de donde estaba = sigue ahi (sus piernas)
+PERSONA_RASTRO_MAX_S = 15.0       # el LiDAR solo mantiene a una persona hasta esto despues de la ultima vez que la
+                                  # camara la vio: si no, una deteccion falsa junto a una caja duraria para siempre
+# Ademas, la seguridad final nunca avanza hacia una persona DELANTE a menos de esto (tambien en manual).
+PERSONA_PARADA_FRENTE_M = 1.50
+VERSION_CONTROLADOR = "2026-11-30 personas: parada inmediata a 2 m; sigue solo sin nadie a 3 m tras escaneo de 180 grados"
 PERSONA_REPETIR_AVISO_S = 20.0    # cada cuanto repite "por favor, muevase" mientras espera
 FRASE_PEDIR_PASO = "Hola. Por favor, muévase del camino para que pueda continuar."
 FRASE_REPETIR = "Por favor, muévase del camino."
@@ -113,10 +129,11 @@ PERSONA_ZONA_RADIO = 1.0          # m: zona que la ruta evita (el seguimiento re
 PERSONA_MEMORIA_S = 3.0           # s que una zona de "rodear" sigue tras dejar de verse
 PERSONA_RECUERDO_S = 10.0         # s que una persona cuenta para la PARADA aunque ya no este en camara
 PERSONA_FUSION_M = 0.8            # detecciones a menos de esto son la misma persona
+PERSONA_EXCLUSION_MAPA_M = 0.7    # m alrededor de cada persona recordada que no se marca ocupado en el mapa
 # Opciones por orden (ir_a, ir_a_punto, girar, avanzar): ver parse_task_options.
 OPCIONES_AL_VER_PERSONA = ("continuar", "rodear", "detenerse", "esperar")   # defecto: continuar
 DISTANCIA_PERSONA_DEFECTO = 3.0   # m de holgura para "detenerse" / "esperar"
-VELOCIDAD_MIN, VELOCIDAD_MAX_ORDEN = 0.05, 0.40
+VELOCIDAD_MIN, VELOCIDAD_MAX_ORDEN = 0.05, 0.60
 LOG_EVERY_STEPS = 30
 
 # Camara de profundidad: obstaculos por encima del plano del LiDAR (mesas, cintas).
@@ -154,8 +171,8 @@ MANIOBRA_BLOQUEO_SEGUNDOS = 3.0    # Seguridad bloqueando la maniobra este tiemp
 # alrededor de lo conocido en vez de ir en linea recta y esquivar a ciegas.
 PLANIFICADOR_ACTIVO = os.getenv("MIR_PLANIFICADOR", "1") != "0"   # MIR_PLANIFICADOR=0 vuelve a la navegacion reactiva
 MAPA_CADA_N_PASOS = 3
-PLAN_VELOCIDAD = 0.30
-PLAN_OMEGA = 0.30
+PLAN_VELOCIDAD = 0.45
+PLAN_OMEGA = 0.40
 # Siguiendo una ruta planificada (que ya guarda distancia a lo conocido), la seguridad
 # final usa margenes de choque, no de comodidad: si no, frena rutas validas en pasillos.
 PLAN_FRENTE_MIN = 0.35
@@ -367,6 +384,7 @@ elif PROFUNDIDAD_ACTIVA:
 depth_sectors = {}
 depth_hits = []
 depth_points_xy = (np.zeros(0), np.zeros(0))
+depth_view = None   # (x_camara, fov, alcance) de la ultima lectura valida de profundidad: permite borrar del mapa
 occupancy_map = mapa_mod.Mapa()
 if MEMORIA_MAPA_ACTIVA and os.path.isfile(MEMORIA_MAPA_ARCHIVO):
     try:
@@ -433,10 +451,8 @@ people = []              # personas ubicadas en el marco del robot (personas.ubi
 person_blocking = False  # una persona delante y cerca: frena el avance
 person_near = False      # una persona cerca: velocidad reducida
 wait_for_people = False  # la tarea pidio "esperar" ante personas
-person_close_latched = False  # ya se aviso de la persona cercana actual (evita repetir la parada)
 person_pause_until = None     # fin de la espera de PERSONA_ESPERA_S (tiempo de simulacion), o None
 person_pause_target = None    # (x, y) en el mundo de la persona por la que se espera
-person_last_present = 0.0     # ultima vez que hubo rastro de esa persona
 person_last_request = 0.0     # ultima vez que se le pidio paso
 person_stuck = False          # la ultima espera termino sin que la persona se fuera (luz naranja)
 person_near_announced = False # ya sono el pitido por la persona cercana actual
@@ -445,8 +461,16 @@ alerts.luz("normal")
 lidar_points_xy = None
 people_zones = []        # (x, y, t) en el mundo, para que el planificador las rodee
 people_memory = []       # personas recordadas: dicts con x_mundo, y_mundo, t, fuente (ver remember_person)
+vigilance = personas.VigilanciaPersonas(PERSONA_PARADA_M, PERSONA_ANGULO_VIGILANCIA, PERSONA_LIBRE_M, PERSONA_LIBRE_S)
+person_phase = None           # espera por personas: None, "esperando" (zona ocupada) o "escaneando"
+person_scan = None            # personas.EscaneoPersonas en curso
+person_scan_forward = None    # frente del robot en el paso anterior del escaneo
+person_scan_blocked_since = None
 person_clear_count = 0
 annotated_frame = None
+last_frame = None        # ultimo fotograma BGR de la camara (para ver_camara)
+camera_job = None        # orden ver_camara en curso: dict con trabajo, cliente, id, fotos, frente_previo
+last_scan_photos = []    # fotos del ultimo escaneo de seguridad por personas (+45, -45, frente)
 step_counter = 0
 avoid_direction = None
 avoid_attempts = 0
@@ -472,6 +496,9 @@ person_since = None
 person_warned = False
 
 destination_by_name = {DESTINATIONS[key]: node for key, node in destination_nodes.items()}
+# Pose de salida, para reiniciar_robot (evaluacion repetible: cada prueba arranca igual).
+START_TRANSLATION = robot_node.getField("translation").getSFVec3f()
+START_ROTATION = robot_node.getField("rotation").getSFRotation()
 
 bridge = None
 if PUENTE_ACTIVO:
@@ -545,26 +572,109 @@ def stop_navigation():
     mode = MODE_GOAL
     manual_speed = 0.0
     manual_omega = 0.0
+    end_person_wait()
+    finish_camera_job("cancelado: el robot recibio otra orden o se detuvo")
 
 
-def person_still_there(target):
-    """Hay rastro de la persona en target: la camara la ve ahi ahora, o el LiDAR tiene ecos ahi."""
-    for p in people:
-        if math.hypot(p["x_mundo"] - target[0], p["y_mundo"] - target[1]) < PERSONA_FUSION_M:
-            return True
+def end_person_wait():
+    """Termina la espera por personas (se cancelo la tarea o se retoma)."""
+    global person_pause_until, person_phase, person_scan, person_scan_blocked_since
+    person_pause_until = None
+    person_phase = None
+    person_scan = None
+    person_scan_blocked_since = None
+
+
+def capture_photo(label):
+    """Foto JPEG (base64) del fotograma actual con lo que el robot sabe en ese instante."""
+    if last_frame is None:
+        return None
+    ok_jpeg, data = cv2.imencode(".jpg", last_frame, [cv2.IMWRITE_JPEG_QUALITY, CAMARA_JPEG_CALIDAD])
+    if not ok_jpeg:
+        return None
+    x, y, yaw = robot_pose(robot_node)
+    return {"etiqueta": label, "t": round(robot.getTime(), 2),
+            "pose": [round(x, 2), round(y, 2), round(math.degrees(yaw), 1)],
+            "personas": [{"holgura": round(p["holgura"], 2), "angulo": round(p["angulo"]), "fuente": p["fuente"],
+                          "posicion": [round(p.get("x_mundo", 0.0), 2), round(p.get("y_mundo", 0.0), 2)]} for p in people],
+            "jpeg_base64": base64.b64encode(data.tobytes()).decode("ascii")}
+
+
+def finish_camera_job(note=None):
+    """Responde la orden ver_camara en curso con las fotos que haya."""
+    global camera_job
+    if camera_job is None:
+        return
+    job, camera_job = camera_job, None
+    result = {"modo": job["trabajo"].modo, "fotos": [f for f in job["fotos"] if f],
+              "incompleto": job["trabajo"].incompleto or note is not None}
+    if note:
+        result["nota"] = note
+    elif job["trabajo"].incompleto:
+        result["nota"] = "No se pudo completar en {:.0f} s (giro bloqueado por la seguridad?); van las fotos que hubo.".format(
+            camara_agente.TIEMPO_MAXIMO_S)
+    bridge.responder(job["cliente"], job["id"], True, result)
+
+
+def refresh_people_with_lidar():
+    """Una persona recordada sigue presente mientras el LiDAR tenga ecos donde estaba (sus piernas),
+    aunque la camara ya no la vea: fuera de su campo de vision (a los lados) o un fallo del detector.
+    Las posiciones estimadas solo por tamano no se refrescan: podrian caer sobre una pared. Y el LiDAR solo
+    la mantiene PERSONA_RASTRO_MAX_S tras la ultima vez que la camara la vio: una deteccion falsa junto a
+    una caja no bloquea para siempre; despues, el escaneo de 180 grados vuelve a mirar con la camara."""
+    if not people_memory:
+        return
     xs, ys = lidar.puntos_xy(front_lidar.getLayerRangeImage(0), back_lidar.getLayerRangeImage(0),
                              front_lidar.getMaxRange(), back_lidar.getMaxRange(), math.degrees(front_lidar.getFov()))
     if len(xs) == 0:
-        return False
+        return
     x, y, yaw = robot_pose(robot_node)
     c, s_ = math.cos(yaw), math.sin(yaw)
     wx, wy = x + c * xs - s_ * ys, y + s_ * xs + c * ys
-    return bool(np.any(np.hypot(wx - target[0], wy - target[1]) < PERSONA_RASTRO_M))
+    now_t = robot.getTime()
+    for known in people_memory:
+        if not known["fuente"].startswith("tamano") and now_t - known.get("t_camara", known["t"]) <= PERSONA_RASTRO_MAX_S and np.any(np.hypot(wx - known["x_mundo"], wy - known["y_mundo"]) < PERSONA_RASTRO_M):
+            known["t"] = now_t
 
 
-def forget_person_near(target):
-    people_memory[:] = [k for k in people_memory
-                        if math.hypot(k["x_mundo"] - target[0], k["y_mundo"] - target[1]) >= PERSONA_FUSION_M]
+def begin_person_wait(nearest):
+    """Detiene la tarea en curso por una persona en la zona de seguridad y avisa por que."""
+    global mode, saved_mode, person_pause_until, person_since, person_warned, person_pause_target, person_last_request
+    global person_phase, person_scan
+    now_t = robot.getTime()
+    person_pause_until = now_t + task_options.get("espera_persona_s", PERSONA_ESPERA_S)
+    person_phase = "esperando"
+    person_scan = None
+    if mode != MODE_WAIT_PERSON:
+        saved_mode = mode
+        mode = MODE_WAIT_PERSON
+    person_since = now_t
+    person_warned = True
+    person_pause_target = (nearest["x_mundo"], nearest["y_mundo"]) if nearest else None
+    person_last_request = now_t
+    alerts.pitido()
+    alerts.decir(FRASE_PEDIR_PASO)
+    report_person_stop(nearest, True)
+
+
+def report_person_stop(nearest, waiting):
+    """Imprime y emite (evento persona_cerca) por que se detuvo el robot."""
+    if nearest:
+        where = "Persona a {:.2f} m (angulo {:.0f}, en ({:.2f}, {:.2f}) [{}])".format(
+            nearest["holgura"], nearest["angulo"], nearest["x_mundo"], nearest["y_mundo"], nearest["fuente"])
+    else:
+        where = "Persona"
+    detail = "{} a menos de {:.1f} m delante o a los lados: el robot se detuvo{}".format(
+        where, PERSONA_PARADA_M,
+        "; sigue solo cuando no haya nadie a menos de {:.1f} m y un escaneo de 180 grados lo confirme (espera maximo {:.0f} s)".format(
+            PERSONA_LIBRE_M, task_options.get("espera_persona_s", PERSONA_ESPERA_S)) if waiting else "")
+    print("PARADA POR PERSONA: " + detail)
+    data = {"tarea_id": task["tarea_id"] if task else None, "motivo": "persona_en_zona_de_seguridad",
+            "distancia_parada_m": PERSONA_PARADA_M, "distancia_libre_m": PERSONA_LIBRE_M, "espera_s": task_options.get("espera_persona_s", PERSONA_ESPERA_S) if waiting else 0, "detalle": detail}
+    if nearest:
+        data.update({"holgura": round(nearest["holgura"], 2), "angulo": round(nearest["angulo"]), "fuente": nearest["fuente"],
+                     "posicion": [round(nearest["x_mundo"], 2), round(nearest["y_mundo"], 2)]})
+    emit("persona_cerca", data)
 
 
 def remember_person(person):
@@ -572,9 +682,11 @@ def remember_person(person):
     now_t = robot.getTime()
     for known in people_memory:
         if math.hypot(known["x_mundo"] - person["x_mundo"], known["y_mundo"] - person["y_mundo"]) < PERSONA_FUSION_M:
-            known.update({"x_mundo": person["x_mundo"], "y_mundo": person["y_mundo"], "t": now_t, "fuente": person["fuente"]})
+            known.update({"x_mundo": person["x_mundo"], "y_mundo": person["y_mundo"], "t": now_t, "t_camara": now_t,
+                          "fuente": person["fuente"]})
             return
-    people_memory.append({"x_mundo": person["x_mundo"], "y_mundo": person["y_mundo"], "t": now_t, "fuente": person["fuente"]})
+    people_memory.append({"x_mundo": person["x_mundo"], "y_mundo": person["y_mundo"], "t": now_t, "t_camara": now_t,
+                          "fuente": person["fuente"]})
 
 
 def remembered_people():
@@ -593,11 +705,6 @@ def remembered_people():
     return result
 
 
-def person_stop_distance(person):
-    """Holgura a la que una persona detiene al robot: mas lejos si esta de frente."""
-    return PERSONA_PARADA_FRENTE_M if abs(person["angulo"]) <= PERSONA_ANGULO_FRENTE else PERSONA_PARADA_M
-
-
 def parse_task_options(args):
     """Opciones opcionales de una orden de movimiento. Lanza ValueError si son invalidas."""
     options = {"al_ver_persona": "continuar", "distancia_persona": DISTANCIA_PERSONA_DEFECTO, "velocidad": PLAN_VELOCIDAD}
@@ -610,13 +717,15 @@ def parse_task_options(args):
         options["distancia_persona"] = max(0.3, min(10.0, float(args["distancia_persona"])))
     if args.get("velocidad") is not None:
         options["velocidad"] = max(VELOCIDAD_MIN, min(VELOCIDAD_MAX_ORDEN, float(args["velocidad"])))
+    if args.get("espera_persona_s") is not None:
+        options["espera_persona_s"] = max(ESPERA_PERSONA_MIN_S, min(ESPERA_PERSONA_MAX_S, float(args["espera_persona_s"])))
     return options
 
 
 def option_args(options):
     # Solo lo que difiere del comportamiento por defecto, para mostrarlo en la tarea.
     defaults = {"al_ver_persona": "continuar", "distancia_persona": DISTANCIA_PERSONA_DEFECTO, "velocidad": PLAN_VELOCIDAD}
-    return {k: v for k, v in options.items() if v != defaults[k]}
+    return {k: v for k, v in options.items() if v != defaults.get(k)}
 
 
 def start_navigation(name, target=None):
@@ -643,6 +752,7 @@ def start_navigation(name, target=None):
     manual_omega = 0.0
     progress_position = planar_position(robot_node)
     progress_time = robot.getTime()
+    finish_camera_job("cancelado: el robot empezo a navegar")
     print("\nINICIANDO RUTA: {}".format(name))
 
 
@@ -675,7 +785,8 @@ def start_maneuver(kind, amount):
 
 
 def handle_command(client, message):
-    global maneuver
+    global maneuver, camera_job, person_phase, person_scan, person_scan_forward, person_scan_blocked_since
+    global last_scan_photos, people_memory, people, vigilance, manual_speed, manual_omega
     cmd = message["cmd"]
     args = message.get("args", {})
     request_id = message.get("id")
@@ -793,6 +904,80 @@ def handle_command(client, message):
             task_id = start_task(cmd, {key: amount}, "puente", parse_task_options(args))
             start_maneuver(cmd, math.radians(amount) if cmd == "girar" else amount)
             ok({"tarea_id": task_id, key: amount})
+        elif cmd == "ver_camara":
+            # Fotos para el agente. "actual" responde ya; "rafaga" y "barrido" responden al terminar.
+            mode_arg = str(args.get("modo", "actual")).strip().lower()
+            if camera_job is not None:
+                fail("Ya hay una orden ver_camara en curso; espera su respuesta")
+                return
+            if last_frame is None:
+                fail("La camara aun no tiene imagen")
+                return
+            if mode_arg == "barrido" and (navigation_active or maneuver is not None or mode == MODE_WAIT_PERSON):
+                # Con una tarea en marcha el robot no gira para el agente: se dan las fotos del ultimo
+                # escaneo de seguridad (si hubo) y una del frente ahora.
+                photos = [dict(f, etiqueta="{} (escaneo de seguridad, hace {:.0f} s)".format(f["etiqueta"], robot.getTime() - f["t"]))
+                          for f in last_scan_photos] + [capture_photo("frente, ahora")]
+                ok({"modo": "barrido", "fotos": [f for f in photos if f], "incompleto": not last_scan_photos,
+                    "nota": "El robot esta en una tarea y no gira para fotografiar: van las fotos del ultimo escaneo de "
+                            "seguridad por personas (si hubo) y una del frente. Para un barrido nuevo, parar antes."})
+                return
+            job = camara_agente.TrabajoCamara(mode_arg, robot.getTime(), args.get("n", 4), args.get("intervalo_s", 0.5),
+                                              PERSONA_ESCANEO_OMEGA)
+            if mode_arg == "barrido":
+                manual_speed = manual_omega = 0.0
+            camera_job = {"trabajo": job, "cliente": client, "id": request_id, "fotos": [],
+                          "frente_previo": planar_forward(robot_node)}
+            return  # responde finish_camera_job()
+        elif cmd == "reverificar_personas":
+            # El agente pide volver a mirar (p. ej. vio en las fotos que no hay nadie): se olvida lo que
+            # la CAMARA no confirmo en el ultimo segundo y empieza el escaneo de 180 grados ya. Si la
+            # camara ve a alguien a menos de PERSONA_LIBRE_M en el escaneo, el robot sigue esperando.
+            if task is None or person_pause_until is None or mode != MODE_WAIT_PERSON:
+                fail("No hay ninguna espera por personas en curso")
+                return
+            now_t = robot.getTime()
+            before = len(people_memory)
+            people_memory[:] = [k for k in people_memory if now_t - k.get("t_camara", k["t"]) <= 1.0]
+            vigilance.ocupada = False
+            person_phase = "escaneando"
+            person_scan = personas.EscaneoPersonas(PERSONA_ESCANEO_GRADOS, PERSONA_ESCANEO_OMEGA)
+            person_scan_forward = planar_forward(robot_node)
+            person_scan_blocked_since = None
+            last_scan_photos = []
+            print("REVERIFICACION PEDIDA: escaneo de 180 grados ya ({} personas no confirmadas por la camara olvidadas)".format(
+                before - len(people_memory)))
+            emit("escaneo_personas", {"tarea_id": task["tarea_id"], "reverificacion": True,
+                                      "detalle": "Reverificacion pedida: escaneo de 180 grados; el robot sigue solo si su camara no ve a nadie a menos de {:.1f} m.".format(PERSONA_LIBRE_M)})
+            ok({"iniciado": True, "personas_olvidadas": before - len(people_memory),
+                "detalle": "El resultado llega como evento: persona_se_aparto (sigue) o persona_durante_escaneo (sigue esperando)."})
+        elif cmd == "olvidar_obstaculos_recientes":
+            radius = max(0.5, min(8.0, float(args.get("radio_m", 3.0))))
+            seconds = max(5.0, min(600.0, float(args.get("segundos", 120.0))))
+            x, y, _ = robot_pose(robot_node)
+            forgotten = occupancy_map.olvidar_recientes(x, y, radius, robot.getTime() - seconds)
+            navigator.replanificar_ya()
+            print("OBSTACULOS RECIENTES OLVIDADOS: {} celdas a menos de {:.1f} m marcadas en los ultimos {:.0f} s".format(
+                forgotten, radius, seconds))
+            ok({"celdas_olvidadas": forgotten, "radio_m": radius, "segundos": seconds,
+                "detalle": "Lo que siga ahi lo vuelven a marcar los sensores en la siguiente lectura."})
+        elif cmd == "reiniciar_robot":
+            # Solo simulacion (evaluacion repetible): vuelve a la pose de salida con el mapa y la memoria vacios.
+            finish_task("cancelada", "reiniciado", "El robot se reinicio a la pose de salida")
+            stop_navigation()
+            maneuver = None
+            robot_node.getField("translation").setSFVec3f(START_TRANSLATION)
+            robot_node.getField("rotation").setSFRotation(START_ROTATION)
+            robot_node.resetPhysics()
+            occupancy_map.log_odds[...] = 0.0
+            occupancy_map.alto[...] = 0.0
+            occupancy_map.ocupado_desde[...] = -np.inf
+            people_memory[:] = []
+            people = []
+            vigilance = personas.VigilanciaPersonas(PERSONA_PARADA_M, PERSONA_ANGULO_VIGILANCIA, PERSONA_LIBRE_M, PERSONA_LIBRE_S)
+            last_scan_photos = []
+            print("ROBOT REINICIADO A LA POSE DE SALIDA")
+            ok({"reiniciado": True, "posicion": [round(START_TRANSLATION[0], 2), round(START_TRANSLATION[1], 2)]})
         elif cmd == "parar":
             had_task = task is not None
             finish_task("cancelada", "parar", "Cancelada por orden 'parar'")
@@ -800,7 +985,8 @@ def handle_command(client, message):
             maneuver = None
             ok({"detenido": True, "habia_tarea": had_task})
         else:
-            fail("Comando desconocido '{}'. Comandos: estado, destinos, escanear, ruta, ir_a, ir_a_punto, girar, avanzar, parar, volcar_profundidad".format(cmd))
+            fail("Comando desconocido '{}'. Comandos: estado, destinos, escanear, ruta, ir_a, ir_a_punto, girar, avanzar, parar, "
+                 "ver_camara, reverificar_personas, olvidar_obstaculos_recientes, reiniciar_robot, volcar_profundidad".format(cmd))
     except (TypeError, ValueError) as error:
         fail("Argumentos invalidos para '{}': {}".format(cmd, error))
     except Exception as error:  # noqa: BLE001 - un error en una orden no debe tumbar el controlador
@@ -828,9 +1014,11 @@ while robot.step(time_step) != -1:
                     px, py, pz = profundidad.puntos_obstaculo_xyz(
                         depth_image, depth_camera.getFov(), depth_camera.getMinRange(), depth_camera.getMaxRange())
                     depth_points_xy = (px, py)
+                    depth_view = (profundidad.POSICION_CAMARA[0], depth_camera.getFov(), depth_camera.getMaxRange())
                     depth_sectors = profundidad.holgura_por_sector(*profundidad.holguras_de_puntos(px, py, pz))
             except Exception as error:
                 depth_sectors = {}
+                depth_view = None
                 if not depth_error_printed:
                     depth_error_printed = True
                     print("ERROR PROFUNDIDAD (se sigue solo con LiDAR): {}".format(error))
@@ -843,11 +1031,16 @@ while robot.step(time_step) != -1:
     if step_counter % MAPA_CADA_N_PASOS == 0:
         try:
             pose = robot_pose(robot_node)
+            # Las personas recordadas no entran al mapa: al caminar dejarian un rastro de "obstaculos"
+            # (sus piernas en el LiDAR, su cuerpo en la profundidad) que cerraba pasillos (sin_ruta).
+            people_out = [(k["x_mundo"], k["y_mundo"], PERSONA_EXCLUSION_MAPA_M) for k in people_memory
+                          if robot.getTime() - k["t"] <= PERSONA_RECUERDO_S]
             for lidar_device, first_angle, position in ((front_lidar, lidar.PRIMER_ANGULO_FRONTAL, lidar.POSICION_FRONTAL),
                                                         (back_lidar, lidar.PRIMER_ANGULO_TRASERO, lidar.POSICION_TRASERO)):
                 occupancy_map.actualizar_lidar(pose, lidar_device.getLayerRangeImage(0), first_angle, position,
-                                               lidar_device.getMaxRange(), math.degrees(lidar_device.getFov()))
-            occupancy_map.actualizar_alto(pose, *depth_points_xy)
+                                               lidar_device.getMaxRange(), math.degrees(lidar_device.getFov()),
+                                               excluir=people_out, t=robot.getTime())
+            occupancy_map.actualizar_alto(pose, *depth_points_xy, excluir=people_out, despejar=depth_view, t=robot.getTime())
         except Exception as error:
             print("ERROR MAPA: {}".format(error))
     left_distance = scan["left"]
@@ -864,6 +1057,7 @@ while robot.step(time_step) != -1:
     if image:
         frame = np.frombuffer(image, dtype=np.uint8).reshape((camera_height, camera_width, 4))
         frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+        last_frame = frame
         if step_counter % YOLO_EVERY_N_STEPS == 0:
             try:
                 person_threshold = YOLO_CONFIANZA_PERSONA if person_model is not None else YOLO_CONFIANZA_PERSONA_YOLO11
@@ -939,7 +1133,7 @@ while robot.step(time_step) != -1:
                 if people:
                     for b, p in zip(person_boxes, people):
                         x1, y1, x2, y2 = [int(v) for v in b.xyxy[0].tolist()]
-                        stops = person_stop_distance(p) >= p["holgura"]
+                        stops = bool(vigilance.en_zona([p]))
                         cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (0, 0, 255) if stops else (0, 200, 0), 2)
                         cv2.putText(annotated_frame, "{:.2f} m [{}]{}".format(p["holgura"], p["fuente"], " STOP" if stops else ""),
                                     (x1, max(15, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
@@ -985,41 +1179,34 @@ while robot.step(time_step) != -1:
         elif key == Keyboard.RIGHT:
             manual_omega = max(-ANGULAR_SPEED_MAX, manual_omega - ANGULAR_SPEED_INCREMENT)
 
-    # PRIORIDAD (cada paso, con las personas RECORDADAS): persona a PERSONA_PARADA_M o menos = detenerse y avisar, sea cual sea
-    # la orden (tambien sin tarea). Se avisa una vez por encuentro; despues la seguridad sigue
-    # impidiendo avanzar hacia ella, pero el agente puede girar o retroceder.
+    # PRIORIDAD (cada paso, con las personas RECORDADAS y refrescadas por el LiDAR): una persona delante
+    # o a los lados a menos de PERSONA_PARADA_M detiene al robot AL INSTANTE, sea cual sea la orden
+    # (tambien sin tarea), y se avisa por que. La tarea sigue solo tras la zona libre y el escaneo.
+    refresh_people_with_lidar()
     tracked = remembered_people()
-    # Una posicion estimada solo por el tamano del recuadro es poco fiable: cuenta solo mientras se ve.
-    close = [p for p in tracked if p["holgura"] <= person_stop_distance(p)
-             and (p["fuente"] != "tamano_aproximado" or p["visto_hace"] <= 0.5)]
-    if close and not person_close_latched:
-        person_close_latched = True
-        nearest = min(close, key=lambda p: p["holgura"])
+    vigilance_action, nearest = vigilance.actualizar(tracked, robot.getTime())
+    moving_task = task is not None and (navigation_active or maneuver is not None)
+    # Con una persona cerca solo se permite alejarse: girar en el sitio o retroceder si todos estan
+    # delante (personas.maniobra_que_aleja). Cualquier otra orden espera, como siempre.
+    escape_ok = False
+    if maneuver is not None and not navigation_active and (vigilance.ocupada or vigilance_action == "detener"):
+        escape_ok, escape_reason = personas.maniobra_que_aleja(maneuver["tipo"], maneuver["objetivo"], vigilance.cerca(tracked))
+        if escape_ok and not maneuver.get("escape_avisado"):
+            maneuver["escape_avisado"] = True
+            print("MANIOBRA PARA ALEJARSE DE LA PERSONA: {} ({})".format(maneuver["tipo"], escape_reason))
+            if task is not None:
+                emit("maniobra_de_escape", {"tarea_id": task["tarea_id"], "tipo": maneuver["tipo"], "detalle": escape_reason})
+    if vigilance_action == "detener":
         manual_speed = 0.0
         manual_omega = 0.0
-        moving_task = task is not None and (navigation_active or maneuver is not None)
-        if moving_task:
-            # Se detiene y ESPERA: al terminar la espera retoma la tarea (ver bloque WAIT_PERSON).
-            person_pause_until = robot.getTime() + PERSONA_ESPERA_S
-            if mode != MODE_WAIT_PERSON:
-                saved_mode = mode
-                mode = MODE_WAIT_PERSON
-            person_since = robot.getTime()
-            person_warned = True
-            person_pause_target = (nearest["x_mundo"], nearest["y_mundo"])
-            person_last_present = person_last_request = robot.getTime()
-            alerts.pitido()
-            alerts.decir(FRASE_PEDIR_PASO)
-        detail = "Persona a {:.2f} m (angulo {:.0f}, en ({:.2f}, {:.2f}) [{}]): el robot se detuvo{}".format(
-            nearest["holgura"], nearest["angulo"], nearest["x_mundo"], nearest["y_mundo"], nearest["fuente"],
-            " y le pide paso; sigue cuando se aparte (espera maximo {:.0f} s)".format(PERSONA_ESPERA_S) if moving_task else "")
-        print("PERSONA CERCA: " + detail)
-        emit("persona_cerca", {"tarea_id": task["tarea_id"] if task else None, "holgura": round(nearest["holgura"], 2),
-                               "angulo": round(nearest["angulo"]), "fuente": nearest["fuente"],
-                               "posicion": [round(nearest["x_mundo"], 2), round(nearest["y_mundo"], 2)],
-                               "espera_s": PERSONA_ESPERA_S if moving_task else 0, "detalle": detail})
-    elif not any(p["holgura"] <= person_stop_distance(p) + PERSONA_REARME_M - PERSONA_PARADA_M for p in tracked):
-        person_close_latched = False
+        if moving_task and not escape_ok:
+            begin_person_wait(nearest)
+        else:
+            report_person_stop(nearest, False)
+    elif vigilance.ocupada and moving_task and person_pause_until is None and not escape_ok:
+        # Una orden nueva con alguien aun en la zona tambien espera (nunca arranca hacia la persona).
+        zone = vigilance.en_zona(tracked)
+        begin_person_wait(min(zone, key=lambda p: p["holgura"]) if zone else None)
     # Bandas de luz y pitido: amarillo con una persona cerca, parpadeo mientras le pide paso,
     # naranja si no se aparto, cian normal. Un pitido al entrar alguien a PERSONA_LENTO_M.
     near_now = any(p["holgura"] <= PERSONA_LENTO_M for p in tracked)
@@ -1046,6 +1233,19 @@ while robot.step(time_step) != -1:
     target_speed = manual_speed if not navigation_active and maneuver is None else 0.0
     target_omega = manual_omega if not navigation_active and maneuver is None else 0.0
 
+    # Orden ver_camara en curso (fotos para el agente). El barrido gira en el sitio (la seguridad final
+    # sigue aplicando); la rafaga y la foto actual no mueven el robot.
+    if camera_job is not None:
+        forward = planar_forward(robot_node)
+        camera_omega, camera_label = camera_job["trabajo"].paso(now, heading_delta(camera_job["frente_previo"], forward))
+        camera_job["frente_previo"] = forward
+        if camera_label:
+            camera_job["fotos"].append(capture_photo(camera_label))
+        if camera_job["trabajo"].mueve_el_robot and not navigation_active and maneuver is None:
+            target_speed, target_omega = 0.0, camera_omega
+        if camera_job["trabajo"].terminado:
+            finish_camera_job()
+
     # Persona DELANTE y cerca. Con ruta planificada no se espera: la persona es una zona a
     # evitar, el planificador busca otra ruta y la seguridad solo frena el avance (puede girar).
     # Sin planificador (navegacion reactiva) se espera a que se aparte.
@@ -1071,28 +1271,62 @@ while robot.step(time_step) != -1:
         if maneuver is not None:
             maneuver["inicio"] += time_step / 1000.0
         if person_pause_until is not None:
-            # Espera por una persona: le pide paso y sigue en cuanto se aparta (sin rastro en camara
-            # ni LiDAR durante PERSONA_LIBRE_S). Si no se aparta en PERSONA_ESPERA_S, se detiene.
-            if person_still_there(person_pause_target):
-                person_last_present = now
-            if now - person_last_present >= PERSONA_LIBRE_S:
-                person_pause_until = None
-                forget_person_near(person_pause_target)
-                mode = saved_mode
-                print("LA PERSONA SE APARTO: REANUDANDO")
-                alerts.decir(FRASE_GRACIAS)
-                if task is not None:
-                    emit("persona_se_aparto", {"tarea_id": task["tarea_id"], "espera_s": round(now - person_since, 1),
-                                               "detalle": "La persona se aparto; el robot retoma la tarea."})
-            elif now >= person_pause_until:
-                person_pause_until = None
+            # Espera por personas: 1) "esperando" hasta que nadie queda a menos de PERSONA_LIBRE_M durante
+            # PERSONA_LIBRE_S; 2) "escaneando" 180 grados; si aparece alguien a menos de PERSONA_LIBRE_M,
+            # vuelve a 1). Al terminar el escaneo sin nadie, retoma. Tras PERSONA_ESPERA_S queda detenido.
+            if now >= person_pause_until:
                 person_stuck = True
                 alerts.decir(FRASE_NO_PUEDO)
                 if task is not None:
-                    finish_task("detenida", "persona_sigue_cerca", "Tras pedir paso y esperar {:.0f} s la persona sigue en ({:.2f}, {:.2f}): el robot queda detenido".format(
-                        PERSONA_ESPERA_S, person_pause_target[0], person_pause_target[1]))
+                    near = vigilance.cerca(tracked)
+                    closest = min(near, key=lambda p: p["holgura"]) if near else None
+                    finish_task("detenida", "persona_sigue_cerca", "Tras esperar {:.0f} s no se pudo confirmar la zona libre (nadie a menos de {:.1f} m y escaneo de 180 grados){}: el robot queda detenido".format(
+                        task_options.get("espera_persona_s", PERSONA_ESPERA_S), PERSONA_LIBRE_M,
+                        "; persona a {:.2f} m en ({:.2f}, {:.2f})".format(closest["holgura"], closest["x_mundo"], closest["y_mundo"]) if closest else ""))
                 stop_navigation()
                 maneuver = None
+            elif person_phase == "escaneando":
+                near = vigilance.cerca(tracked)
+                if near:
+                    closest = min(near, key=lambda p: p["holgura"])
+                    vigilance.reactivar(now)
+                    person_phase, person_scan = "esperando", None
+                    detail = "Persona a {:.2f} m durante el escaneo (en ({:.2f}, {:.2f})): sigue esperando".format(
+                        closest["holgura"], closest["x_mundo"], closest["y_mundo"])
+                    print("ESCANEO INTERRUMPIDO: " + detail)
+                    if task is not None:
+                        emit("persona_durante_escaneo", {"tarea_id": task["tarea_id"], "holgura": round(closest["holgura"], 2),
+                                                         "posicion": [round(closest["x_mundo"], 2), round(closest["y_mundo"], 2)], "detalle": detail})
+                else:
+                    forward = planar_forward(robot_node)
+                    scan_index_before = person_scan.indice
+                    scan_omega = person_scan.paso(heading_delta(person_scan_forward, forward))
+                    person_scan_forward = forward
+                    if person_scan.indice > scan_index_before:
+                        # Fotos del escaneo de seguridad: el agente las pide con ver_camara(modo="barrido").
+                        photo = capture_photo(camara_agente.BARRIDO_ETIQUETAS[min(scan_index_before, 2)])
+                        if photo:
+                            last_scan_photos.append(photo)
+                    if scan_omega is None:
+                        mode = saved_mode
+                        end_person_wait()
+                        print("ESCANEO DE 180 GRADOS SIN PERSONAS A MENOS DE {:.1f} m: REANUDANDO".format(PERSONA_LIBRE_M))
+                        alerts.decir(FRASE_GRACIAS)
+                        if task is not None:
+                            emit("persona_se_aparto", {"tarea_id": task["tarea_id"], "espera_s": round(now - person_since, 1),
+                                                       "detalle": "Nadie a menos de {:.1f} m y escaneo de 180 grados sin personas; el robot retoma la tarea.".format(PERSONA_LIBRE_M)})
+                    else:
+                        target_omega = scan_omega
+            elif not vigilance.ocupada:
+                person_phase = "escaneando"
+                person_scan = personas.EscaneoPersonas(PERSONA_ESCANEO_GRADOS, PERSONA_ESCANEO_OMEGA)
+                person_scan_forward = planar_forward(robot_node)
+                person_scan_blocked_since = None
+                last_scan_photos = []
+                print("NADIE A MENOS DE {:.1f} m: ESCANEO DE 180 GRADOS ANTES DE SEGUIR".format(PERSONA_LIBRE_M))
+                if task is not None:
+                    emit("escaneo_personas", {"tarea_id": task["tarea_id"],
+                                              "detalle": "Nadie a menos de {:.1f} m durante {:.0f} s; escaneo de 180 grados antes de seguir.".format(PERSONA_LIBRE_M, PERSONA_LIBRE_S)})
             elif now - person_last_request >= PERSONA_REPETIR_AVISO_S:
                 person_last_request = now
                 alerts.decir(FRASE_REPETIR)
@@ -1100,7 +1334,7 @@ while robot.step(time_step) != -1:
             person_warned = True
             emit("persona_bloqueando", {"tarea_id": task["tarea_id"], "segundos": round(now - person_since, 1),
                                         "detalle": "Una persona frena la tarea; el robot sigue esperando. Se puede esperar mas o cancelar."})
-        if person_pause_until is None and not person_blocking and person_clear_count >= PERSON_CLEAR_DETECTIONS:
+        if person_pause_until is None and not vigilance.ocupada and not person_blocking and person_clear_count >= PERSON_CLEAR_DETECTIONS:
             mode = saved_mode
             if mode in (MODE_AVOID_TURN, MODE_AVOID_FOLLOW):
                 avoid_started = now
@@ -1265,10 +1499,13 @@ while robot.step(time_step) != -1:
             navigator.replanificar_ya()
         if step_counter % LOG_EVERY_STEPS == 0:
             print("SEGURIDAD CORREDOR: {} | STOP".format(scan_text(scan)))
-    # Precaucion con rotaciones junto a maquinaria cercana.
+    # Precaucion con rotaciones junto a maquinaria cercana. El escaneo por personas gira en el sitio
+    # con los margenes de choque (como la ruta planificada).
+    scanning = mode == MODE_WAIT_PERSON and person_phase == "escaneando"
+    camera_turning = camera_job is not None and camera_job["trabajo"].mueve_el_robot and not navigation_active and maneuver is None
     if abs(target_omega) > 0.0 and target_speed == 0.0:
         turn_direction = "LEFT" if target_omega > 0 else "RIGHT"
-        if not (plan_turn_clear(scan, turn_direction) if planned else turn_clearance(scan, turn_direction)):
+        if not (plan_turn_clear(scan, turn_direction) if planned or scanning or camera_turning else turn_clearance(scan, turn_direction)):
             target_omega = 0.0
             safety_block = "sin_espacio_para_girar_" + ("izquierda" if turn_direction == "LEFT" else "derecha")
             if step_counter % LOG_EVERY_STEPS == 0:
@@ -1280,10 +1517,25 @@ while robot.step(time_step) != -1:
         if target_speed > 0.0:
             target_speed = 0.0
             safety_block = "persona_delante"
-        if mode == MODE_WAIT_PERSON:
+        if mode == MODE_WAIT_PERSON and not scanning:
             target_omega = 0.0
     elif person_near and target_speed > PERSONA_VELOCIDAD:
         target_speed = PERSONA_VELOCIDAD  # pasar con cuidado
+
+    # Escaneo por personas que la seguridad no deja girar: no se pudo mirar alrededor, sigue esperando.
+    if scanning and person_phase == "escaneando":
+        if requested_omega != 0.0 and target_omega == 0.0:
+            if person_scan_blocked_since is None:
+                person_scan_blocked_since = now
+            elif now - person_scan_blocked_since > PERSONA_ESCANEO_BLOQUEO_S:
+                print("ESCANEO BLOQUEADO ({}): no se puede girar para mirar; sigue esperando".format(safety_block))
+                if task is not None:
+                    emit("escaneo_bloqueado", {"tarea_id": task["tarea_id"], "regla": safety_block,
+                                               "detalle": "La seguridad impide girar para el escaneo de 180 grados; el robot sigue detenido y lo reintenta."})
+                vigilance.reactivar(now)
+                person_phase, person_scan, person_scan_blocked_since = "esperando", None, None
+        else:
+            person_scan_blocked_since = None
 
     # Navegacion frenada por la seguridad (por ejemplo, no puede girar hacia el destino):
     # se informa en segundos con la regla exacta, en vez de esperar al vigilante de progreso.

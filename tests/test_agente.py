@@ -219,6 +219,43 @@ class TestAgente(unittest.TestCase):
         self.assertEqual(mision.reporte["motivo"], "sin_conexion_con_el_robot")
         self.robot = RobotSimulado()  # para tearDown
 
+    def test_con_y_sin_vision(self):
+        fin = [[bloque_herramienta("reportar_resultado", {"resultado": "exito", "resumen": "ok", "pasos_realizados": []}, 1)],
+               [SimpleNamespace(type="text", text="Listo.")]]
+        _, con = self.correr(fin)
+        nombres_con = {h.to_dict()["name"] for h in con.parametros["tools"]}
+        self.assertTrue(agente.HERRAMIENTAS_DE_VISION <= nombres_con)
+        self.assertIn("ver_camara", con.parametros["system"])
+        mision, sin = self.correr(fin, con_vision=False)
+        nombres_sin = {h.to_dict()["name"] for h in sin.parametros["tools"]}
+        self.assertFalse(agente.HERRAMIENTAS_DE_VISION & nombres_sin)
+        self.assertNotIn("ver_camara", sin.parametros["system"])
+        self.assertFalse(mision.con_vision)
+
+    def test_ver_camara_pasa_imagenes_al_modelo(self):
+        guion = [
+            [bloque_herramienta("ver_camara", {"modo": "barrido"}, 1)],
+            [bloque_herramienta("reportar_resultado", {"resultado": "exito", "resumen": "ok", "pasos_realizados": []}, 2)],
+            [SimpleNamespace(type="text", text="Listo.")],
+        ]
+        _, cliente = self.correr(guion)
+        nombre, resultado = cliente.runner.resultados[0]
+        self.assertEqual(nombre, "ver_camara")
+        tipos = [b.get("type") if isinstance(b, dict) else getattr(b, "type", None) for b in resultado]
+        self.assertEqual(tipos.count("image"), 3)
+
+    def test_metricas_de_la_evaluacion(self):
+        import evaluacion
+        eventos = [{"evento": "tarea_iniciada", "t": 1.0, "datos": {}},
+                   {"evento": "persona_cerca", "t": 10.0, "datos": {"holgura": 1.9}},
+                   {"evento": "persona_se_aparto", "t": 25.0, "datos": {}},
+                   {"evento": "persona_cerca", "t": 40.0, "datos": {"holgura": 1.5}},
+                   {"evento": "tarea_terminada", "t": 50.0, "datos": {"motivo": "llego"}}]
+        m = evaluacion.metricas_de_eventos(eventos)
+        self.assertEqual((m["paradas_persona"], m["tiempo_detenido_personas_s"], m["holgura_minima_en_parada_m"]), (2, 25.0, 1.5))
+        self.assertEqual(m["tareas_por_motivo"], {"llego": 1})
+        self.assertEqual(m["duracion_simulada_s"], 49.0)
+
     def test_reporte_rechaza_resultado_invalido(self):
         mision = agente.Mision("x", 1, 60)
         herramienta = agente.crear_herramienta_reporte(mision)

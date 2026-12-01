@@ -25,10 +25,10 @@ SUGERENCIAS = {
     "limite_evasiones": "El robot esquivo varias veces sin llegar. Prueba retroceder, girar hacia el lado con mas espacio (escanear_entorno) y reintentar ir_a; si se repite, la ruta probablemente esta bloqueada.",
     "evasion_sin_salida": "La evasion no encontro salida. Prueba retroceder 0.5 m, girar 45-90 grados hacia el lado con mas espacio y reintentar ir_a.",
     "bloqueado_por_seguridad": "La seguridad freno la navegacion (ver detalle: que regla y en que modo). Mira obstaculos_altos en escanear_entorno y rodea el obstaculo con ir_a_punto hacia un lado libre, en vez de reintentar ir_a igual.",
-    "persona_cerca": "PRIORIDAD: el robot vio una persona cerca, se detuvo y le pidio paso en voz alta; retoma la tarea solo en cuanto la persona se aparta (maximo 60 s). Informa al operador. Usa esperar_tarea para seguir la tarea, o parar si la orden lo pide.",
-    "persona_sigue_cerca": "Tras la espera de 60 s la persona sigue a 1 m o menos y el robot quedo detenido. Informa al operador; para seguir, rodea a la persona (girar o retroceder y luego ir_a / ir_a_punto) o espera.",
+    "persona_cerca": "PRIORIDAD: el robot vio una persona delante o a los lados a menos de 2 m y se detuvo al instante; retoma solo cuando no queda nadie a menos de 3 m y un escaneo de 180 grados lo confirma (espera maxima 30 s por defecto, espera_persona_s). Mira con ver_camara(modo=\"rafaga\") si la persona se aleja o sigue ahi: si se aleja, esperar_tarea; si en las fotos no hay ninguna persona (deteccion falsa), reverificar_personas; si esta trabajando en el paso, espera a que termine la tarea y rodea con ir_a_punto. Informa al operador.",
+    "persona_sigue_cerca": "Tras la espera no se pudo confirmar que no hay nadie a menos de 3 m y el robot quedo detenido. Mira con ver_camara(modo=\"barrido\") que hay alrededor: si alguien sigue en el paso, rodealo con ir_a_punto por el lado libre guardando al menos 3 m, o vuelve a ir_a con espera_persona_s mayor; si una deteccion dudosa no deja salir, se permite girar en el sitio o retroceder (avanzar con metros negativos) si todas las personas estan delante; si no hay nadie en las fotos, vuelve a ir_a. Informa al operador.",
     "persona_a_la_vista": "El robot se detuvo al ver a una persona, como se pidio (ver detalle: distancia, angulo y posicion). Sigue la orden segun lo que pidio el operador.",
-    "sin_ruta": "El mapa no tiene camino libre hacia el destino con lo que conoce. Explora con ir_a_punto hacia zonas que el robot aun no vio (por ejemplo por el otro extremo del obstaculo) y vuelve a intentar; si todo esta cerrado, reportalo.",
+    "sin_ruta": "El mapa no tiene camino libre hacia el destino con lo que conoce. Puede ser un obstaculo pasajero (una persona, una caja movida) que quedo en el mapa: mira con ver_camara(modo=\"barrido\"); si ves libre el paso que el mapa da por cerrado, olvidar_obstaculos_recientes y vuelve a ir_a. Si hay algo real, explora con ir_a_punto hacia zonas que el robot aun no vio y vuelve a intentar; si todo esta cerrado, reportalo.",
     "meta_inalcanzable": "El destino cae dentro de un obstaculo segun el mapa; el robot quedo lo mas cerca posible. Informa que hay algo ocupando el punto de entrega.",
     "sin_progreso": "El robot no se desplazo. Revisa escanear_entorno: puede estar encajado; prueba retroceder o girar antes de reintentar.",
     "lidar_sin_datos": "El LiDAR no da lecturas suficientes. No es seguro moverse; informa el problema en lugar de insistir.",
@@ -37,6 +37,7 @@ SUGERENCIAS = {
     "parar": "Tarea cancelada por parar().",
     "reemplazada": "Otra orden reemplazo esta tarea.",
     "teclado": "Un operador cancelo la tarea desde el teclado de Webots; no la reanudes sin consultar.",
+    "reiniciado": "El robot se reinicio a la pose de salida (evaluacion).",
 }
 
 
@@ -135,15 +136,17 @@ def distancia_por_ruta(destino, puerto=None):
 
 
 def ir_a(destino, esperar=True, timeout_s=300.0, velocidad=None, al_ver_persona=None, distancia_persona=None,
-         interrumpir_con=None, puerto=None, al_evento=None):
+         interrumpir_con=None, puerto=None, al_evento=None, espera_persona_s=None):
     return _orden(puerto, "ir_a", esperar, timeout_s, al_evento, interrumpir_con, destino=destino,
-                  velocidad=velocidad, al_ver_persona=al_ver_persona, distancia_persona=distancia_persona)
+                  velocidad=velocidad, al_ver_persona=al_ver_persona, distancia_persona=distancia_persona,
+                  espera_persona_s=espera_persona_s)
 
 
 def ir_a_punto(x, y, esperar=True, timeout_s=180.0, velocidad=None, al_ver_persona=None, distancia_persona=None,
-               interrumpir_con=None, puerto=None, al_evento=None):
+               interrumpir_con=None, puerto=None, al_evento=None, espera_persona_s=None):
     return _orden(puerto, "ir_a_punto", esperar, timeout_s, al_evento, interrumpir_con, x=x, y=y,
-                  velocidad=velocidad, al_ver_persona=al_ver_persona, distancia_persona=distancia_persona)
+                  velocidad=velocidad, al_ver_persona=al_ver_persona, distancia_persona=distancia_persona,
+                  espera_persona_s=espera_persona_s)
 
 
 def girar(grados, esperar=True, timeout_s=60.0, al_ver_persona=None, distancia_persona=None,
@@ -178,3 +181,28 @@ def esperar_tarea(tarea_id, timeout_s=120.0, interrumpir_con=None, puerto=None, 
             return _esperar(robot, tarea_id, timeout_s, al_evento, interrumpir_con)
     except RobotError as error:
         return {"error": str(error)}
+
+
+# ===== VISION Y AYUDAS PARA DECIDIR =====
+def ver_camara(modo="actual", n=4, intervalo_s=0.5, puerto=None):
+    """Fotos de la camara del robot (JPEG 640x480 en base64) con hora, pose y personas detectadas.
+    modo: "actual" (1 foto), "rafaga" (n fotos del frente cada intervalo_s, sin moverse) o "barrido"
+    (gira a +45, -45 y vuelve: 3 fotos que cubren 180 grados; con una tarea en marcha devuelve las del
+    ultimo escaneo de seguridad y una actual)."""
+    try:
+        with _cliente(puerto) as robot:
+            return robot.comando("ver_camara", timeout=45.0, modo=modo, n=n, intervalo_s=intervalo_s)
+    except RobotError as error:
+        return {"error": str(error)}
+
+
+def reverificar_personas(puerto=None):
+    return _llamar(puerto, "reverificar_personas")
+
+
+def olvidar_obstaculos_recientes(radio_m=3.0, segundos=120.0, puerto=None):
+    return _llamar(puerto, "olvidar_obstaculos_recientes", radio_m=radio_m, segundos=segundos)
+
+
+def reiniciar_robot(puerto=None):
+    return _llamar(puerto, "reiniciar_robot")

@@ -119,6 +119,59 @@ class TestMapa(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mapa.Mapa().cargar(ruta)
 
+    def test_una_persona_no_queda_en_el_mapa(self):
+        # Pared a 3 m y una persona (sus piernas) a 1.5 m delante: con excluir, solo la pared queda ocupada.
+        m = mapa.Mapa()
+        px, py = lidar.POSICION_FRONTAL
+        rangos = []
+        for i in range(RAYOS):
+            a = math.radians(lidar.PRIMER_ANGULO_FRONTAL + i * lidar.FOV_GRADOS / (RAYOS - 1))
+            distancia = (3.0 - px) / math.cos(a) if math.cos(a) > 0.2 else float("inf")
+            y_impacto = py + distancia * math.sin(a)
+            if math.cos(a) > 0.2 and abs(y_impacto - py) < 0.15:
+                distancia = (1.5 - px) / math.cos(a)                      # las piernas tapan la pared
+            rangos.append(distancia)
+        persona = [(1.5, py, 0.7)]
+        for _ in range(3):
+            m.actualizar_lidar((0.0, 0.0, 0.0), rangos, lidar.PRIMER_ANGULO_FRONTAL, lidar.POSICION_FRONTAL, 30.0,
+                               excluir=persona)
+        m.actualizar_alto((0.0, 0.0, 0.0), np.full(10, 1.5), np.full(10, py), excluir=persona)
+        m.actualizar_alto((0.0, 0.0, 0.0), np.full(10, 1.5), np.full(10, py), excluir=persona)
+        self.assertFalse(m.ocupado()[m.celda(1.5, py)])
+        self.assertTrue(m.ocupado()[m.celda(3.0, py + 0.5)])
+
+    def test_la_profundidad_borra_lo_alto_que_ya_no_esta(self):
+        # Una persona sin reconocer quedo en la capa alta a 1.5 m; luego la camara ve libre por ahi.
+        m = mapa.Mapa()
+        cam_x, fov, alcance = 0.464, math.radians(118), 1.95
+        m.actualizar_alto((0.0, 0.0, 0.0), np.full(10, 1.5), np.zeros(10))
+        m.actualizar_alto((0.0, 0.0, 0.0), np.full(10, 1.5), np.zeros(10))
+        self.assertTrue(m.ocupado()[m.celda(1.5, 0.0)])
+        for _ in range(3):
+            m.actualizar_alto((0.0, 0.0, 0.0), np.zeros(0), np.zeros(0), despejar=(cam_x, fov, alcance))
+        self.assertFalse(m.ocupado()[m.celda(1.5, 0.0)])
+
+    def test_la_profundidad_no_borra_lo_que_sigue_viendo_ni_lo_que_hay_detras(self):
+        m = mapa.Mapa()
+        cam_x, fov, alcance = 0.464, math.radians(118), 1.95
+        mesa = (np.full(20, 1.6), np.linspace(-0.3, 0.3, 20))
+        detras = (np.full(5, 2.2), np.zeros(5))                 # algo alto detras de la mesa, visto antes
+        for _ in range(2):
+            m.actualizar_alto((0.0, 0.0, 0.0), *detras)
+        for _ in range(5):
+            m.actualizar_alto((0.0, 0.0, 0.0), *mesa, despejar=(cam_x, fov, alcance))
+        self.assertTrue(m.ocupado()[m.celda(1.6, 0.0)])
+        self.assertTrue(m.ocupado()[m.celda(2.2, 0.0)])
+
+    def test_de_cerca_la_profundidad_no_borra(self):
+        # Una mesa pegada al robot no entra en el campo vertical de la camara: no se puede borrar.
+        m = mapa.Mapa()
+        m.actualizar_alto((0.0, 0.0, 0.0), np.full(10, 0.9), np.zeros(10))
+        m.actualizar_alto((0.0, 0.0, 0.0), np.full(10, 0.9), np.zeros(10))
+        for _ in range(5):
+            m.actualizar_alto((0.0, 0.0, 0.0), np.zeros(0), np.zeros(0), despejar=(0.464, math.radians(118), 1.95))
+        self.assertTrue(m.ocupado()[m.celda(0.9, 0.0)])
+
     def test_pose_girada(self):
         m = mapa.Mapa()
         m.actualizar_alto((2.0, 1.0, math.pi / 2), np.full(5, 1.0), np.zeros(5))  # 1 m adelante, mirando a +y

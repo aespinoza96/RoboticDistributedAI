@@ -579,6 +579,10 @@ WoodenChair {
 }
 DEF PERSONA_MOVIL Pedestrian {
   translation -2.51 -5.18 1.27
+  controller "obstaculos_moviles"
+  controllerArgs [
+    "--animado"
+  ]
 }
 Pose {
   translation 1.77 6.5 1.05
@@ -954,10 +958,4 @@ Can {
   translation 0.008372870748514154 0.576140686985118 0.2938382192225545
   rotation 0.13893075793788742 -0.6962227743102102 0.704252861570756 -2.979970264632099
   name "can(8)"
-}
-# Supervisor dedicado exclusivamente al Pedestrian (controllers/obstaculos_moviles)
-Robot {
-  name "supervisor_pedestrian"
-  supervisor TRUE
-  controller "obstaculos_moviles"
 }

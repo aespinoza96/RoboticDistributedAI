@@ -11,7 +11,7 @@ def cargar():
     with open(RUTA, encoding="utf-8") as archivo:
         arbol = ast.parse(archivo.read())
     nombres_constantes = {"PLAN_VELOCIDAD", "OPCIONES_AL_VER_PERSONA", "DISTANCIA_PERSONA_DEFECTO",
-                          "VELOCIDAD_MIN", "VELOCIDAD_MAX_ORDEN"}
+                          "VELOCIDAD_MIN", "VELOCIDAD_MAX_ORDEN", "ESPERA_PERSONA_MIN_S", "ESPERA_PERSONA_MAX_S"}
     nodos = [n for n in arbol.body if isinstance(n, ast.Assign) and any(
         (isinstance(t, ast.Name) and t.id in nombres_constantes) or
         (isinstance(t, ast.Tuple) and any(getattr(e, "id", None) in nombres_constantes for e in t.elts)) for t in n.targets)]
@@ -36,6 +36,12 @@ class TestOpciones(unittest.TestCase):
         self.assertEqual(o["distancia_persona"], 10.0)
         self.assertEqual(o["velocidad"], self.e["VELOCIDAD_MAX_ORDEN"])
         self.assertEqual(set(self.e["option_args"](o)), {"al_ver_persona", "distancia_persona", "velocidad"})
+
+    def test_espera_por_persona_acotada(self):
+        o = self.e["parse_task_options"]({"espera_persona_s": 1000})
+        self.assertEqual(o["espera_persona_s"], self.e["ESPERA_PERSONA_MAX_S"])
+        self.assertEqual(self.e["option_args"](o), {"espera_persona_s": self.e["ESPERA_PERSONA_MAX_S"]})
+        self.assertNotIn("espera_persona_s", self.e["parse_task_options"]({}))
 
     def test_opcion_invalida(self):
         with self.assertRaises(ValueError):
